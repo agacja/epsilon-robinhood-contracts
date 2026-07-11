@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {TraitsLib, MakerTraits} from "./libraries/TraitsLib.sol";
+import {Order} from "./OrderTypes.sol";
+// PORT (Robinhood Chain / Chainlink): the RedStone ProxyConnector was removed.
+// It appended a signed RedStone data payload to every router call; under Chainlink
+// there is no payload, and ProxyConnector.proxyCalldata REVERTS with
+// CalldataMustHaveValidPayload() when the RedStone marker is absent (it validates
+// the calldata tail before forwarding). The ChainlinkPriceVerifier pulls prices
+// on-chain, so the Matcher now forwards bare calldata via a plain call.
+
+interface IERC20Metadata {
+    function decimals() external view returns (uint8);
+}
+
+/// @notice Aggregator-style swap routes — mirrors EpsilonRouter.SwapRoutes
+struct SwapRoutes {
+    address[] targets;
+    bytes[] callDatas;
+    uint256[] amounts;
+}
+
+interface IEpsilonRouter {
+    function hashOrder(Order calldata order) external view returns (bytes32);
+    function globalKeepers(address keeper) external view returns (bool);
+    function matchingFeeBps() external view returns (uint16);
+    function maxKeeperFeeBps() external view returns (uint16);
+
+    function matcherPullLeg(
+        Order calldata order,
+        bytes calldata signature,
+        uint256 fillAmount,
+        address recipient,
+        address keeperRecipient,
+        uint16 keeperFeeBps
+    ) external returns (uint256 netToRecipient, uint256 oraclePrice);
+
+    function matcherExecuteHybridLeg(
+        Order calldata order,
+        bytes calldata signature,
+        uint256 ringAmount,
+        uint256 overflowAmount,
+        address recipient,
+        address keeperRecipient,
+        SwapRoutes calldata overflowRoutes,
+        uint16 keeperFeeBps
+    ) external returns (uint256 ringNet, uint256 overflowOut, uint256 oraclePrice);
+}
+
+/// @title EpsilonMatcher
+/// @notice Standalone CoW-style P2P matching module for Epsilon orders.
+/// @dev Must be whitelisted on the router via `setAuthorizedMatcher` before it can move maker funds.
+///      The router still owns invalidation, signature verification, oracle readiness,
+///      and fee distribution — this contract only orchestrates pairing/ring logic.
+contract EpsilonMatcher {
+    using TraitsLib for MakerTraits;
+
+    IEpsilonRouter public immutable ROUTER;
+
+    uint256 private constant BPS_DENOMINATOR = 10000;
+
+    /// @notice Per-leg DEX overflow routing. Empty `routes.targets` = no overflow for this leg.
+    struct OverflowRoute {
+        SwapRoutes routes;
+    }
+
+    struct HybridRingParams {
+        bytes[] signatures;
+        uint256[] ringAmounts;
+        OverflowRoute[] overflows;
+    }
+
+    event OrdersMatched(
+        bytes32 indexed sellOrderHash,
+        bytes32 indexed buyOrderHash,
+        address indexed keeper,
+        uint256 amountA,
+        uint256 amountB,
+        uint256 clearingPrice
+    );
+    event RingMatched(bytes32 indexed ringId, address indexed keeper, uint256 numOrders);
+
+    error NotKeeper();
+    error SwapWithZeroAmount();
+    error OrdersNotOpposite();
+    error LengthMismatch();
+    error RingTooSmall();
+    error RingNotClosed();
+    error RingPriceUnfair();
+    error InvalidAmount();
+    error DuplicateOrder();
+
+    modifier onlyKeeper() {
+        if (!ROUTER.globalKeepers(msg.sender)) revert NotKeeper();
+        _;
+    }
+
+    constructor(address router) {
+        ROUTER = IEpsilonRouter(router);
+    }
+
+    /// @dev Calls router.matcherPullLeg via a bare router call (no oracle payload suffix under Chainlink)
+    function _ringFairnessCheck(
+        Order[] calldata orders,
+        bytes32[] memory hashes,
+        uint256[] calldata amounts,
+        uint256[] memory outputAmounts,
+        uint16 keeperFeeBps,
+        uint256 n
+    ) private {
+        uint256 _matchingFeeBps = ROUTER.matchingFeeBps();
+        for (uint256 i; i < n;) {
+            uint256 next = (i + 1) % n;
+            // Mirror the router's VAT fee model (_matcherDistribute): keeper and
+            // referral are flat bps of the leg amount; the matcher protocol cut is
+            // matchingFeeBps% OF those fees — not a flat bps of the amount. A
+            // referralFeeBps with no referrer levies nothing.
+            uint256 rBps = orders[next].referrer == address(0) ? 0 : orders[next].referralFeeBps;
+            uint256 netReceived;
+            uint256 totalFeeBps;
+            unchecked {
+                uint256 kFee = (amounts[next] * keeperFeeBps) / BPS_DENOMINATOR;
+                uint256 rFee = (amounts[next] * rBps) / BPS_DENOMINATOR;
+                uint256 pFee = ((kFee + rFee) * _matchingFeeBps) / BPS_DENOMINATOR;
+                netReceived = amounts[next] - kFee - rFee - pFee;
+                // Effective total in bps for the slippage default below. The VAT
+                // term is CEILED: the actual pFee can carry a fractional bp (e.g.
+                // keeper 25bps at 10% VAT = 2.5bps), and flooring it here would
+                // make a perfectly fair ring fail the tolerance by that fraction.
+                totalFeeBps = keeperFeeBps + rBps
+                    + ((keeperFeeBps + rBps) * _matchingFeeBps + BPS_DENOMINATOR - 1) / BPS_DENOMINATOR;
+            }
+            uint256 maxSlippage = orders[i].makerTraits.maxSlippageBps();
+            if (maxSlippage == 0) maxSlippage = totalFeeBps;
+            // A tolerance of >=100% means "accept anything" — without this clamp the
+            // unchecked subtraction below would wrap and make the order unmatchable.
+            if (maxSlippage < BPS_DENOMINATOR) {
+                uint256 minAcceptable;
+                unchecked { minAcceptable = (outputAmounts[i] * (BPS_DENOMINATOR - maxSlippage)) / BPS_DENOMINATOR; }
+                if (netReceived < minAcceptable) revert RingPriceUnfair();
+            }
+            emit OrdersMatched(hashes[i], hashes[next], msg.sender, amounts[i], amounts[next], 0);
+            unchecked { ++i; }
+        }
+    }
+
+    function _callMatcherPullLeg(
+        Order calldata order,
+        bytes calldata signature,
+        uint256 fillAmount,
+        address recipient,
+        address keeperRecipient,
+        uint16 keeperFeeBps
+    ) private returns (uint256 netToRecipient, uint256 oraclePrice) {
+        bytes memory encoded = abi.encodeCall(
+            IEpsilonRouter.matcherPullLeg,
+            (order, signature, fillAmount, recipient, keeperRecipient, keeperFeeBps)
+        );
+        bytes memory result = _routerCall(encoded);
+        (netToRecipient, oraclePrice) = abi.decode(result, (uint256, uint256));
+    }
+
+    /// @dev Calls router.matcherExecuteHybridLeg (bare calldata; no oracle payload)
+    function _callMatcherExecuteHybridLeg(
+        Order calldata order,
+        bytes calldata signature,
+        uint256 ringAmount,
+        uint256 overflowAmount,
+        address recipient,
+        address keeperRecipient,
+        SwapRoutes calldata overflowRoutes,
+        uint16 keeperFeeBps
+    ) private returns (uint256 ringNet, uint256 overflowOut, uint256 oraclePrice) {
+        bytes memory encoded = abi.encodeCall(
+            IEpsilonRouter.matcherExecuteHybridLeg,
+            (order, signature, ringAmount, overflowAmount, recipient, keeperRecipient, overflowRoutes, keeperFeeBps)
+        );
+        bytes memory result = _routerCall(encoded);
+        (ringNet, overflowOut, oraclePrice) = abi.decode(result, (uint256, uint256, uint256));
+    }
+
+    /// @dev Forward an encoded call to the Router, bubbling any revert data.
+    ///      Replaces RedStone's ProxyConnector.proxyCalldata (no payload to append
+    ///      under Chainlink). Non-payable — matcher legs never move native ETH.
+    function _routerCall(bytes memory encoded) private returns (bytes memory) {
+        (bool ok, bytes memory result) = address(ROUTER).call(encoded);
+        if (!ok) {
+            assembly {
+                revert(add(result, 0x20), mload(result))
+            }
+        }
+        return result;
+    }
+
+    /// @notice Match two opposing orders at the oracle clearing price (no DEX needed)
+    function matchOrders(
+        Order calldata sellOrder,
+        bytes calldata sellSig,
+        Order calldata buyOrder,
+        bytes calldata buySig,
+        uint256 matchAmountA,
+        uint16 keeperFeeBps
+    ) external onlyKeeper returns (uint256 amountB) {
+        if (matchAmountA == 0) revert SwapWithZeroAmount();
+        if (sellOrder.tokenIn != buyOrder.tokenOut || sellOrder.tokenOut != buyOrder.tokenIn) revert OrdersNotOpposite();
+
+        address buyRecv = buyOrder.receiver != address(0) ? buyOrder.receiver : buyOrder.maker;
+        address sellRecv = sellOrder.receiver != address(0) ? sellOrder.receiver : sellOrder.maker;
+
+        (, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, matchAmountA, buyRecv, msg.sender, keeperFeeBps);
+
+        amountB = (matchAmountA * oraclePrice) / (10 ** IERC20Metadata(sellOrder.tokenIn).decimals());
+        if (amountB == 0) revert InvalidAmount();
+
+        _callMatcherPullLeg(buyOrder, buySig, amountB, sellRecv, msg.sender, keeperFeeBps);
+
+        emit OrdersMatched(ROUTER.hashOrder(sellOrder), ROUTER.hashOrder(buyOrder), msg.sender, matchAmountA, amountB, oraclePrice);
+    }
+
+    /// @notice Match one sell order against multiple buy orders in a single TX
+    function batchMatchOrders(
+        Order calldata sellOrder,
+        bytes calldata sellSig,
+        Order[] calldata buyOrders,
+        bytes[] calldata buySigs,
+        uint256[] calldata matchAmounts,
+        uint16 keeperFeeBps
+    ) external onlyKeeper {
+        uint256 len = buyOrders.length;
+        if (len == 0 || len != buySigs.length || len != matchAmounts.length) revert LengthMismatch();
+
+        _batchMatchInner(sellOrder, sellSig, buyOrders, buySigs, matchAmounts, keeperFeeBps);
+    }
+
+    function _batchMatchInner(
+        Order calldata sellOrder,
+        bytes calldata sellSig,
+        Order[] calldata buyOrders,
+        bytes[] calldata buySigs,
+        uint256[] calldata matchAmounts,
+        uint16 keeperFeeBps
+    ) private {
+        for (uint256 i; i < buyOrders.length;) {
+            _batchMatchLeg(sellOrder, sellSig, buyOrders[i], buySigs[i], matchAmounts[i], keeperFeeBps);
+            unchecked { ++i; }
+        }
+    }
+
+    function _batchMatchLeg(
+        Order calldata sellOrder,
+        bytes calldata sellSig,
+        Order calldata buy,
+        bytes calldata buySig,
+        uint256 amtA,
+        uint16 keeperFeeBps
+    ) private {
+        if (amtA == 0) revert SwapWithZeroAmount();
+        if (sellOrder.tokenIn != buy.tokenOut || sellOrder.tokenOut != buy.tokenIn) revert OrdersNotOpposite();
+
+        address buyRecv = buy.receiver != address(0) ? buy.receiver : buy.maker;
+        address sellRecv = sellOrder.receiver != address(0) ? sellOrder.receiver : sellOrder.maker;
+
+        (, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, amtA, buyRecv, msg.sender, keeperFeeBps);
+
+        uint256 amtB = (amtA * oraclePrice) / (10 ** IERC20Metadata(sellOrder.tokenIn).decimals());
+        if (amtB == 0) revert InvalidAmount();
+
+        _callMatcherPullLeg(buy, buySig, amtB, sellRecv, msg.sender, keeperFeeBps);
+
+        emit OrdersMatched(ROUTER.hashOrder(sellOrder), ROUTER.hashOrder(buy), msg.sender, amtA, amtB, oraclePrice);
+    }
+
+    /// @notice Match N orders forming a ring: orders[i].tokenOut == orders[i+1].tokenIn, last wraps
+    /// @dev Pure P2P settlement at oracle price, per-leg slippage enforced via ring fairness check.
+    function matchRingOrders(
+        Order[] calldata orders,
+        bytes[] calldata signatures,
+        uint256[] calldata amounts,
+        uint16 keeperFeeBps
+    ) external onlyKeeper {
+        uint256 n = orders.length;
+        if (n < 3 || n > 10) revert RingTooSmall();
+        if (signatures.length != n || amounts.length != n) revert LengthMismatch();
+
+        bytes32[] memory hashes = new bytes32[](n);
+        uint256[] memory outputAmounts = new uint256[](n);
+        uint256[] memory oraclePrices = new uint256[](n);
+
+        // Loop 1: ring closure check + hash computation + duplicate detection
+        for (uint256 i; i < n;) {
+            if (orders[i].tokenOut != orders[(i + 1) % n].tokenIn) revert RingNotClosed();
+            if (amounts[i] == 0) revert SwapWithZeroAmount();
+            hashes[i] = ROUTER.hashOrder(orders[i]);
+            for (uint256 j; j < i;) {
+                if (hashes[j] == hashes[i]) revert DuplicateOrder();
+                unchecked { ++j; }
+            }
+            unchecked { ++i; }
+        }
+
+        // Loop 2: pull each leg via router primitive. Router enforces sig/expiry/oracle/invalidation.
+        for (uint256 i; i < n;) {
+            uint256 prev = (i + n - 1) % n;
+            address prevReceiver = orders[prev].receiver != address(0) ? orders[prev].receiver : orders[prev].maker;
+            (, uint256 oraclePrice) = _callMatcherPullLeg(orders[i], signatures[i], amounts[i], prevReceiver, msg.sender, keeperFeeBps);
+            oraclePrices[i] = oraclePrice;
+
+            uint256 decimalsIn = 10 ** IERC20Metadata(orders[i].tokenIn).decimals();
+            outputAmounts[i] = (amounts[i] * oraclePrice) / decimalsIn;
+            if (outputAmounts[i] == 0) revert InvalidAmount();
+
+            unchecked { ++i; }
+        }
+
+        // Loop 3: ring fairness check per leg
+        _ringFairnessCheck(orders, hashes, amounts, outputAmounts, keeperFeeBps, n);
+
+        emit RingMatched(keccak256(abi.encodePacked(hashes)), msg.sender, n);
+    }
+
+    /// @notice Hybrid ring settlement: P2P at bottleneck flow + per-leg DEX overflow for excess
+    function matchRingOrdersHybrid(
+        Order[] calldata orders,
+        HybridRingParams calldata p,
+        uint16 keeperFeeBps
+    ) external onlyKeeper {
+        uint256 n = orders.length;
+        if (n < 3 || n > 10) revert RingTooSmall();
+        if (p.signatures.length != n || p.ringAmounts.length != n || p.overflows.length != n) revert LengthMismatch();
+
+        bytes32[] memory hashes = new bytes32[](n);
+        uint256[] memory outputAmounts = new uint256[](n);
+
+        // Loop 1: closure + duplicate detection
+        for (uint256 i; i < n;) {
+            if (orders[i].tokenOut != orders[(i + 1) % n].tokenIn) revert RingNotClosed();
+            if (p.ringAmounts[i] == 0) revert SwapWithZeroAmount();
+            hashes[i] = ROUTER.hashOrder(orders[i]);
+            for (uint256 j; j < i;) {
+                if (hashes[j] == hashes[i]) revert DuplicateOrder();
+                unchecked { ++j; }
+            }
+            unchecked { ++i; }
+        }
+
+        // Loop 2: execute each leg atomically (ring portion + optional overflow)
+        for (uint256 i; i < n;) {
+            uint256 prev = (i + n - 1) % n;
+            address prevReceiver = orders[prev].receiver != address(0) ? orders[prev].receiver : orders[prev].maker;
+
+            uint256 overflowAmount = 0;
+            if (p.overflows[i].routes.targets.length > 0) {
+                unchecked { overflowAmount = orders[i].amountIn - p.ringAmounts[i]; }
+            }
+
+            (, , uint256 oraclePrice) = _callMatcherExecuteHybridLeg(
+                orders[i],
+                p.signatures[i],
+                p.ringAmounts[i],
+                overflowAmount,
+                prevReceiver,
+                msg.sender,
+                p.overflows[i].routes,
+                keeperFeeBps
+            );
+
+            uint256 decimalsIn = 10 ** IERC20Metadata(orders[i].tokenIn).decimals();
+            outputAmounts[i] = (p.ringAmounts[i] * oraclePrice) / decimalsIn;
+            if (outputAmounts[i] == 0) revert InvalidAmount();
+
+            unchecked { ++i; }
+        }
+
+        // Loop 3: ring fairness check per leg
+        _ringFairnessCheck(orders, hashes, p.ringAmounts, outputAmounts, keeperFeeBps, n);
+
+        emit RingMatched(keccak256(abi.encodePacked(hashes)), msg.sender, n);
+    }
+}
