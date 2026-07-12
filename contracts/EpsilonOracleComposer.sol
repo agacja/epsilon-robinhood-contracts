@@ -20,7 +20,8 @@ interface IEpsilonTWAPOracle {
 ///      reads cost zero gas (they're inlined into bytecode at deploy).
 contract EpsilonOracleComposer is Ownable {
 
-    uint256 private constant BPS_DENOMINATOR = 10000;
+    // PPM (1e6) denominator — matches EpsilonRouter (1 bps = 100 ppm).
+    uint256 private constant PPM_DENOMINATOR = 1_000_000;
 
     /// @notice The TWAP oracle composer reads from. Owner-mutable so the
     ///         composer can follow a TWAP oracle migration without a full
@@ -50,14 +51,14 @@ contract EpsilonOracleComposer is Ownable {
     /// @notice Extra slippage tolerance applied when validating a composed
     ///         (multi-hop) price. Compensates for compound oracle error across
     ///         two hops. Read by the verifier; cap 5%.
-    uint16 public derivedPriceSlippageBpsBonus = 50;
+    uint32 public derivedPriceSlippagePpmBonus = 5_000; // 50 bps
 
     // ---------------------------------------------------------------------------
     // Events
     // ---------------------------------------------------------------------------
     event TWAPOracleSet(address indexed twapOracle);
     event PairIntermediateOverrideSet(address indexed token0, address indexed token1, address indexed intermediate);
-    event DerivedPriceSlippageBonusSet(uint16 bps);
+    event DerivedPriceSlippageBonusSet(uint32 ppm);
 
     // ---------------------------------------------------------------------------
     // Errors
@@ -111,10 +112,10 @@ contract EpsilonOracleComposer is Ownable {
         emit PairIntermediateOverrideSet(t0, t1, intermediate);
     }
 
-    function setDerivedPriceSlippageBonus(uint16 bps) external onlyOwner {
-        if (bps > 500) revert InvalidSlippageBonus(); // cap at 5%
-        derivedPriceSlippageBpsBonus = bps;
-        emit DerivedPriceSlippageBonusSet(bps);
+    function setDerivedPriceSlippageBonus(uint32 ppm) external onlyOwner {
+        if (ppm > 50_000) revert InvalidSlippageBonus(); // cap at 5%
+        derivedPriceSlippagePpmBonus = ppm;
+        emit DerivedPriceSlippageBonusSet(ppm);
     }
 
     // ============================================================================

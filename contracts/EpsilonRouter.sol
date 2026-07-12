@@ -97,7 +97,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 slot1;
         uint256 slot2;
         uint128 totalAmountIn;
-        uint16 flexibilityBps;
+        uint32 flexibilityPpm;
         bool exists;
         bool shortCircuit;
         bool triggerReached;
@@ -107,19 +107,19 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint128 intervalSeconds;
         uint128 totalExecutions;
         uint128 totalAmountIn;
-        uint16 flexibilityBps;
+        uint32 flexibilityPpm;
         bool shortCircuit;
         SwapRoutes routes;
     }
 
     struct TrailingExecutionParams {
-        uint16 trailPercent;
+        uint32 trailPpm;
         address designatedKeeper;
         SwapRoutes routes;
     }
 
     struct TrailingInitParams {
-        uint16 trailPercent;
+        uint32 trailPpm;
         address designatedKeeper;
     }
 
@@ -133,22 +133,27 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     IPermit2 public immutable PERMIT2;
 
     address public feeCollector;
-    // VAT rate: protocol fee = protocolFeeBps% OF the keeper+referral fees levied
-    // (NOT a flat % of the trade). 1000 = 10%: keeper 20bps + referral 10bps
-    // => protocol adds 3bps. Range 0..10000 (0..100% of fees).
-    uint16 public protocolFeeBps = 1000;
-    uint16 public maxKeeperFeeBps = 500;  // 5% cap — keeper cannot pass more than this
-    uint16 public maxReferralFeeBps = 100;
-    // VAT rate for matched fills: matcher protocol cut = matchingFeeBps% OF the
-    // keeper+referral fees on the leg (same model as protocolFeeBps). 1000 = 10%.
-    uint16 public matchingFeeBps = 1000;
-    uint16 public triggerToleranceBps = 30;
-    uint16 public globalDefaultSlippageBps = 300;
+    // All rates below are PPM (parts-per-million, denominator 1_000_000;
+    // 1 bps = 100 ppm). PPM replaced bps so the VAT protocol fee stays
+    // representable when the total fee is small (10% of a sub-10bps fee is a
+    // fraction of a bps — an integer-bps system floors it to zero).
+    // VAT rate: protocol fee = protocolFeePpm/1e6 OF the keeper+referral fees
+    // levied (NOT a flat % of the trade). 100_000 = 10%: keeper 20bps (2000 ppm)
+    // + referral 10bps (1000 ppm) => protocol adds 3bps (300 ppm).
+    // Range 0..1_000_000 (0..100% of fees).
+    uint32 public protocolFeePpm = 100_000;
+    uint32 public maxKeeperFeePpm = 50_000;  // 5% cap — keeper cannot pass more than this
+    uint32 public maxReferralFeePpm = 10_000; // 1%
+    // VAT rate for matched fills: matcher protocol cut = matchingFeePpm/1e6 OF
+    // the keeper+referral fees on the leg (same model as protocolFeePpm).
+    uint32 public matchingFeePpm = 100_000;
+    uint32 public triggerTolerancePpm = 3_000;        // 30 bps
+    uint32 public globalDefaultSlippagePpm = 30_000;  // 300 bps
     // Slot B:
     address public priceVerifier;
     bool private _paused;
     bool public globalSurplusEnabled;
-    uint16 internal surplusSplitBps = 5000;
+    uint32 internal surplusSplitPpm = 500_000;
 
     address public manager;
     address[] public fallbackOracles;
@@ -160,25 +165,26 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     mapping(address => bool) public authorizedMatchers;
 
 
-    uint16 transient _currentKeeperFeeBps;
+    uint32 transient _currentKeeperFeePpm;
     address transient _currentKeeperRecipient;
 
     mapping(bytes32 => address) public orderPostHook;
     uint256 public postHookGasLimit = 500_000;
-    mapping(bytes32 => uint16) internal pairDefaultSlippageBps;
+    mapping(bytes32 => uint32) internal pairDefaultSlippagePpm;
 
-    bytes32 private constant ORDER_TYPEHASH = keccak256("Order(uint256 salt,address maker,address receiver,address tokenIn,address tokenOut,uint256 amountIn,uint256 triggerPrice,uint256 makerTraits,address referrer,uint16 referralFeeBps)");
-    uint256 private constant BPS_DENOMINATOR = 10000;
-    uint256 private constant TRAIL_PERCENT_OFFSET = 128;
-    uint256 private constant TRAIL_INITIALIZED_BIT = 144;
+    bytes32 private constant ORDER_TYPEHASH = keccak256("Order(uint256 salt,address maker,address receiver,address tokenIn,address tokenOut,uint256 amountIn,uint256 triggerPrice,uint256 makerTraits,address referrer,uint32 referralFeePpm)");
+    uint256 private constant PPM_DENOMINATOR = 1_000_000;
+    uint256 private constant TRAIL_PPM_OFFSET = 128;
+    uint256 private constant TRAIL_PPM_MASK = 0xFFFFFF;
+    uint256 private constant TRAIL_INITIALIZED_BIT = 152;
     bytes4 private constant ERC1271_MAGIC_VALUE = 0x1626ba7e;
 
     event OrderRegistered(bytes32 indexed orderHash, address indexed maker);
     event FallbackOraclesSet(uint256 count);
     event PostHookGasLimitSet(uint256 gasLimit);
-    event TriggerToleranceSet(uint16 bps);
-    event PairDefaultSlippageSet(address indexed tokenA, address indexed tokenB, uint16 bps);
-    event GlobalDefaultSlippageSet(uint16 bps);
+    event TriggerToleranceSet(uint32 ppm);
+    event PairDefaultSlippageSet(address indexed tokenA, address indexed tokenB, uint32 ppm);
+    event GlobalDefaultSlippageSet(uint32 ppm);
     event OrderFilled(
         bytes32 indexed orderHash,
         address indexed maker,
@@ -213,9 +219,6 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         _;
     }
 
-    /// @notice Canonical wrapped-native token. Used for native-ETH input on
-    /// swap() and for the unwrap-on-output path. Immutable; passing zero
-    /// permanently disables both ETH paths.
     IWETH public immutable WETH;
 
     constructor(address _feeCollector, address _permit2, address _priceVerifier, address _weth) {
@@ -226,19 +229,18 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         WETH = IWETH(_weth);
     }
 
-    /// @notice Accept native ETH only when WETH.withdraw forwards it back to
-    /// the router. Any other sender is rejected.
+
     receive() external payable {
         if (msg.sender != address(WETH)) revert OnlyWethReceiver();
     }
 
     function _domainNameAndVersion() internal pure override returns (string memory name, string memory version) {
         name = "EpsilonRouter";
-        version = "6";
+        version = "7";
     }
 
     function hashOrder(Order calldata order) public view returns (bytes32) {
-        return _hashTypedData(keccak256(abi.encode(ORDER_TYPEHASH, order.salt, order.maker, order.receiver, order.tokenIn, order.tokenOut, order.amountIn, order.triggerPrice, MakerTraits.unwrap(order.makerTraits), order.referrer, order.referralFeeBps)));
+        return _hashTypedData(keccak256(abi.encode(ORDER_TYPEHASH, order.salt, order.maker, order.receiver, order.tokenIn, order.tokenOut, order.amountIn, order.triggerPrice, MakerTraits.unwrap(order.makerTraits), order.referrer, order.referralFeePpm)));
     }
     function _validateKeeper(bytes32 orderHash) internal view {
         address keeper = designatedKeeper[orderHash];
@@ -270,39 +272,39 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     }
 
     function registerDcaOrder(
-        Order calldata order, 
-        uint128 intervalSeconds, 
-        uint128 totalExecutions, 
-        uint128 totalAmountIn, 
-        uint16 flexibilityBps, 
+        Order calldata order,
+        uint128 intervalSeconds,
+        uint128 totalExecutions,
+        uint128 totalAmountIn,
+        uint32 flexibilityPpm,
         bool shortCircuit,
         address _designatedKeeper
     ) external returns (bytes32 orderHash) {
         _validateOrderParams(order);
         if (!order.makerTraits.allowMultipleFills()) revert NotDcaOrder();
         if (intervalSeconds == 0 || totalExecutions == 0) revert InvalidParams();
-        if (flexibilityBps > 2000) revert InvalidParams();
-        
+        if (flexibilityPpm > 200_000) revert InvalidParams();
+
         uint256 baseAmount;
         unchecked {
             baseAmount = totalAmountIn / totalExecutions;
         }
         if (baseAmount != order.amountIn) revert DcaAmountMismatch();
-        
+
         orderHash = _registerBase(order, _designatedKeeper);
         OrderData storage data = orderData[orderHash];
         unchecked { data.slot1 = (uint256(totalExecutions) << 128) | uint256(intervalSeconds); }
         data.totalAmountIn = totalAmountIn;
-        data.flexibilityBps = flexibilityBps;
+        data.flexibilityPpm = flexibilityPpm;
         data.shortCircuit = shortCircuit;
     }
 
-    function registerTrailingStopOrder(Order calldata order, uint16 trailPercent, address _designatedKeeper) external returns (bytes32 orderHash) {
+    function registerTrailingStopOrder(Order calldata order, uint32 trailPpm, address _designatedKeeper) external returns (bytes32 orderHash) {
         if (!order.makerTraits.isTrailing()) revert NotTrailingOrder();
-        if (trailPercent == 0 || trailPercent > 10000) revert InvalidTrailPercent();
+        if (trailPpm == 0 || trailPpm > PPM_DENOMINATOR) revert InvalidTrailPercent();
         if (_designatedKeeper == address(0)) revert ZeroAddress();
         orderHash = _registerBase(order, _designatedKeeper);
-        unchecked { orderData[orderHash].slot1 = uint256(trailPercent) << TRAIL_PERCENT_OFFSET; }
+        unchecked { orderData[orderHash].slot1 = uint256(trailPpm) << TRAIL_PPM_OFFSET; }
     }
     function setOrderDesignatedKeeper(Order calldata order, address newKeeper) external {
         bytes32 orderHash = hashOrder(order);
@@ -317,13 +319,13 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         Order calldata order,
         bytes calldata signature,
         SwapRoutes calldata routes,
-        uint16 keeperFeeBps
+        uint32 keeperFeePpm
     ) external nonReentrant whenNotPaused returns (uint256 amountOut) {
-        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
+        if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
         // Unregistered signed orders skip _validateOrderParams, so cap the
         // maker-chosen referral fee here before it reaches unchecked fee math.
-        if (order.referralFeeBps > maxReferralFeeBps) revert ReferralFeeTooHigh();
-        _currentKeeperFeeBps = keeperFeeBps;
+        if (order.referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
+        _currentKeeperFeePpm = keeperFeePpm;
         _currentKeeperRecipient = address(0); // reset before the msg.sender-fallback read (multi-leg txs)
         bytes32 orderHash = hashOrder(order);
         address maker = order.maker;
@@ -354,12 +356,12 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         emit OrderFilled(orderHash, maker, msg.sender, makingAmount, amountOut, 0);
     }
 
-    function executeDcaOrder(Order calldata order, bytes calldata signature, DcaExecutionParams calldata params, uint16 keeperFeeBps) external nonReentrant whenNotPaused returns (uint256 amountOut) {
-        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
+    function executeDcaOrder(Order calldata order, bytes calldata signature, DcaExecutionParams calldata params, uint32 keeperFeePpm) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+        if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
         // Re-check on EVERY fill (not just first-fill init) so a lowered cap
         // applies to in-flight DCA orders, matching fillOrder/matcher behavior.
-        if (order.referralFeeBps > maxReferralFeeBps) revert ReferralFeeTooHigh();
-        _currentKeeperFeeBps = keeperFeeBps;
+        if (order.referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
+        _currentKeeperFeePpm = keeperFeePpm;
         _currentKeeperRecipient = address(0); // reset before the msg.sender-fallback read (multi-leg txs)
         bytes32 orderHash = hashOrder(order);
         address maker = order.maker;
@@ -375,7 +377,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             _verifySignature(maker, orderHash, signature);
             if (!order.makerTraits.allowMultipleFills()) revert NotDcaOrder();
             if (params.intervalSeconds == 0 || params.totalExecutions == 0) revert InvalidParams();
-            if (params.flexibilityBps > 2000) revert InvalidParams();
+            if (params.flexibilityPpm > 200_000) revert InvalidParams();
             
             uint256 baseAmount;
             unchecked {
@@ -389,7 +391,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             data.exists = true;
             _orderCreator[orderHash] = maker;
             data.totalAmountIn = params.totalAmountIn;
-            data.flexibilityBps = params.flexibilityBps;
+            data.flexibilityPpm = params.flexibilityPpm;
             data.shortCircuit = params.shortCircuit;
         }
         
@@ -453,10 +455,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     ///      (updateTrailingStopHighWaterMark) and execution is hash-gated —
     ///      orderHash commits to every order field, so a tampered order can
     ///      never reach an initialized state. Keepers pass "".
-    function executeTrailingStop(Order calldata order, bytes calldata signature, TrailingExecutionParams calldata params, uint16 keeperFeeBps) external nonReentrant whenNotPaused returns (uint256 amountOut) {
-        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
-        if (order.referralFeeBps > maxReferralFeeBps) revert ReferralFeeTooHigh();
-        _currentKeeperFeeBps = keeperFeeBps;
+    function executeTrailingStop(Order calldata order, bytes calldata signature, TrailingExecutionParams calldata params, uint32 keeperFeePpm) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+        if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
+        if (order.referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
+        _currentKeeperFeePpm = keeperFeePpm;
         _currentKeeperRecipient = address(0); // reset before the msg.sender-fallback read (multi-leg txs)
         bytes32 orderHash = hashOrder(order);
         address maker = order.maker;
@@ -483,14 +485,14 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 currentPrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
         
         uint128 highWaterMark = uint128(slot1);
-        uint16 storedTrailPercent;
+        uint32 storedTrailPpm;
         uint256 triggerPrice;
-        
+
         unchecked {
-            storedTrailPercent = uint16((slot1 >> TRAIL_PERCENT_OFFSET) & 0xFFFF);
-            triggerPrice = (uint256(highWaterMark) * (BPS_DENOMINATOR - storedTrailPercent)) / BPS_DENOMINATOR;
+            storedTrailPpm = uint32((slot1 >> TRAIL_PPM_OFFSET) & TRAIL_PPM_MASK);
+            triggerPrice = (uint256(highWaterMark) * (PPM_DENOMINATOR - storedTrailPpm)) / PPM_DENOMINATOR;
         }
-            uint256 trailBand = (triggerPrice * triggerToleranceBps) / BPS_DENOMINATOR;
+            uint256 trailBand = (triggerPrice * triggerTolerancePpm) / PPM_DENOMINATOR;
         if (currentPrice > triggerPrice + trailBand) revert OrderNotReady();
         
         uint256 makingAmount = order.amountIn;
@@ -519,9 +521,9 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             _verifySignature(order.maker, orderHash, signature);
             _validateOrderParams(order);
             if (!order.makerTraits.isTrailing()) revert NotTrailingOrder();
-            if (initParams.trailPercent == 0 || initParams.trailPercent > 10000) revert InvalidTrailPercent();
+            if (initParams.trailPpm == 0 || initParams.trailPpm > PPM_DENOMINATOR) revert InvalidTrailPercent();
             if (initParams.designatedKeeper == address(0)) revert ZeroAddress();
-            unchecked { data.slot1 = uint256(initParams.trailPercent) << TRAIL_PERCENT_OFFSET; }
+            unchecked { data.slot1 = uint256(initParams.trailPpm) << TRAIL_PPM_OFFSET; }
             data.exists = true;
             _orderCreator[orderHash] = order.maker;
             designatedKeeper[orderHash] = initParams.designatedKeeper;
@@ -535,19 +537,19 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         } else {
             if (!globalKeepers[msg.sender] && msg.sender != order.maker) revert Unauthorized();
         }
-        uint16 tp; bool init; uint128 hwm;
-        unchecked { tp = uint16((data.slot1 >> TRAIL_PERCENT_OFFSET) & 0xFFFF); init = (data.slot1 & (uint256(1) << TRAIL_INITIALIZED_BIT)) != 0; hwm = uint128(data.slot1); }
+        uint32 tp; bool init; uint128 hwm;
+        unchecked { tp = uint32((data.slot1 >> TRAIL_PPM_OFFSET) & TRAIL_PPM_MASK); init = (data.slot1 & (uint256(1) << TRAIL_INITIALIZED_BIT)) != 0; hwm = uint128(data.slot1); }
         if (tp == 0) revert NotTrailingStop();
         uint256 currentPrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
         if (!init || currentPrice > hwm) {
-            unchecked { data.slot1 = currentPrice | (uint256(tp) << TRAIL_PERCENT_OFFSET) | (uint256(1) << TRAIL_INITIALIZED_BIT); }
+            unchecked { data.slot1 = currentPrice | (uint256(tp) << TRAIL_PPM_OFFSET) | (uint256(1) << TRAIL_INITIALIZED_BIT); }
             emit TrailingStopUpdated(orderHash, currentPrice);
         }
     }
 
-    function executeTrusted(Order calldata order, bytes calldata signature, address[] calldata targets, bytes[] calldata callDatas, uint16 keeperFeeBps) external nonReentrant whenNotPaused returns (uint256 amountOut) {
-        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
-        _currentKeeperFeeBps = keeperFeeBps;
+    function executeTrusted(Order calldata order, bytes calldata signature, address[] calldata targets, bytes[] calldata callDatas, uint32 keeperFeePpm) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+        if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
+        _currentKeeperFeePpm = keeperFeePpm;
         _currentKeeperRecipient = address(0); // reset before the msg.sender-fallback read (multi-leg txs)
         if (!trustedKeepers[msg.sender]) revert InvalidKeeper();
         if (!order.makerTraits.trustKeeper()) revert TrustedExecutionNotAllowed();
@@ -583,7 +585,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
         if (order.triggerPrice > 0) {
             uint256 expectedOut = (amountToSwap * order.triggerPrice) / (10 ** _decimalsOf(order.tokenIn));
-            uint256 minOutput = (expectedOut * (BPS_DENOMINATOR - maxSlippage)) / BPS_DENOMINATOR;
+            uint256 minOutput = (expectedOut * (PPM_DENOMINATOR - maxSlippage)) / PPM_DENOMINATOR;
             if (amountOut < minOutput) revert InsufficientOutput();
         }
         OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, amountToSwap, amountOut, maxSlippage, order.makerTraits.isStopLoss(), true);
@@ -600,7 +602,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 minAmountOut,
         bool unwrapOut,
         address referrer,
-        uint16 referralFeeBps,
+        uint32 referralFeePpm,
         bool takeFeesInTokenIn,
         SwapRoutes calldata routes,
         IPermit2.PermitTransferFrom calldata permit,
@@ -608,20 +610,20 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     ) external payable nonReentrant whenNotPaused returns (uint256 amountOut) {
         if (amountIn == 0) revert SwapWithZeroAmount();
         if (tokenIn == tokenOut) revert SameToken();
-        if (referralFeeBps > maxReferralFeeBps) revert ReferralFeeTooHigh();
+        if (referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
         uint256 n = routes.targets.length;
         if (n == 0) revert EmptyRoutes();
         if (n != routes.callDatas.length || n != routes.amounts.length) revert LengthMismatch();
 
         // No referrer => no referral fee => no VAT protocol fee (fee-free swap).
-        uint16 rBps = referrer == address(0) ? 0 : referralFeeBps;
+        uint32 rPpm = referrer == address(0) ? 0 : referralFeePpm;
 
         // When fees are taken in tokenIn they are reserved off `amountIn` before
         // the swap, so only amountToSwap is routed. When taken in tokenOut,
         // amountToSwap == amountIn and fees come off the output.
         uint256 referralFee; uint256 protocolFee; uint256 amountToSwap;
         if (takeFeesInTokenIn) {
-            (referralFee, protocolFee) = _directSwapFees(amountIn, rBps);
+            (referralFee, protocolFee) = _directSwapFees(amountIn, rPpm);
             unchecked { amountToSwap = amountIn - referralFee - protocolFee; }
         } else {
             amountToSwap = amountIn;
@@ -654,7 +656,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             tokenIn.safeTransferFrom(msg.sender, address(this), amountIn);
         }
 
-        // tokenIn-side fees: transfer the reserved portion. rBps guarantees a
+        // tokenIn-side fees: transfer the reserved portion. rPpm guarantees a
         // referrer is set whenever referralFee > 0.
         if (takeFeesInTokenIn) {
             if (protocolFee > 0) tokenIn.safeTransfer(feeCollector, protocolFee);
@@ -681,7 +683,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (takeFeesInTokenIn) {
             amountOut = grossOut;
         } else {
-            (referralFee, protocolFee) = _directSwapFees(grossOut, rBps);
+            (referralFee, protocolFee) = _directSwapFees(grossOut, rPpm);
             if (protocolFee > 0) tokenOut.safeTransfer(feeCollector, protocolFee);
             if (referralFee > 0) tokenOut.safeTransfer(referrer, referralFee);
             unchecked { amountOut = grossOut - referralFee - protocolFee; }
@@ -707,10 +709,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 fillAmount,
         address recipient,
         address keeperRecipient,
-        uint16 keeperFeeBps
+        uint32 keeperFeePpm
     ) external nonReentrant whenNotPaused onlyAuthorizedMatcher returns (uint256 netToRecipient, uint256 oraclePrice) {
-        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
-        _currentKeeperFeeBps = keeperFeeBps;
+        if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
+        _currentKeeperFeePpm = keeperFeePpm;
         _currentKeeperRecipient = address(0); // reset before the msg.sender-fallback read (multi-leg txs)
         if (fillAmount == 0) revert SwapWithZeroAmount();
         _validateOrderParams(order);
@@ -725,7 +727,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (order.triggerPrice != 0 && !_isOrderReady(order, oraclePrice)) revert OrderNotReady();
 
         _invalidateOrder(order, orderHash, remaining, fillAmount, order.maker);
-        netToRecipient = _matcherDistribute(order.tokenIn, order.maker, recipient, fillAmount, order.referrer, order.referralFeeBps, keeperRecipient);
+        netToRecipient = _matcherDistribute(order.tokenIn, order.maker, recipient, fillAmount, order.referrer, order.referralFeePpm, keeperRecipient);
     }
 
     function matcherExecuteHybridLeg(
@@ -736,10 +738,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         address recipient,
         address keeperRecipient,
         SwapRoutes calldata overflowRoutes,
-        uint16 keeperFeeBps
+        uint32 keeperFeePpm
     ) external nonReentrant whenNotPaused onlyAuthorizedMatcher returns (uint256 ringNet, uint256 overflowOut, uint256 oraclePrice) {
-        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
-        _currentKeeperFeeBps = keeperFeeBps;
+        if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
+        _currentKeeperFeePpm = keeperFeePpm;
         _currentKeeperRecipient = address(0); // reset before the msg.sender-fallback read (multi-leg txs)
         if (ringAmount == 0) revert SwapWithZeroAmount();
         _validateOrderParams(order); // same gate as matcherPullLeg — hybrid legs must not bypass it
@@ -756,7 +758,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
         _invalidateOrder(order, orderHash, remaining, totalFill, order.maker);
 
-        ringNet = _matcherDistribute(order.tokenIn, order.maker, recipient, ringAmount, order.referrer, order.referralFeeBps, keeperRecipient);
+        ringNet = _matcherDistribute(order.tokenIn, order.maker, recipient, ringAmount, order.referrer, order.referralFeePpm, keeperRecipient);
 
         _currentKeeperRecipient = keeperRecipient;
         if (overflowAmount > 0) {
@@ -775,21 +777,21 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         address to,
         uint256 amount,
         address referrer,
-        uint16 referralFeeBps,
+        uint32 referralFeePpm,
         address keeperRecipient
     ) private returns (uint256 netAmount) {
-        if (referralFeeBps > maxReferralFeeBps) revert ReferralFeeTooHigh();
+        if (referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
         token.safeTransferFrom(from, address(this), amount);
         uint256 pFee; uint256 kFee; uint256 rFee;
-        uint16 kFeeBps = _currentKeeperFeeBps;
+        uint32 kFeePpm = _currentKeeperFeePpm;
         // No referrer => no referral fee (nothing reserved-but-unpaid, no VAT on it).
-        uint16 rBps = referrer == address(0) ? 0 : referralFeeBps;
-        // VAT: the matcher protocol cut is matchingFeeBps% of the keeper+referral
+        uint32 rPpm = referrer == address(0) ? 0 : referralFeePpm;
+        // VAT: the matcher protocol cut is matchingFeePpm/1e6 of the keeper+referral
         // fees levied on the matched fill (not a flat % of the amount).
         unchecked {
-            kFee = (amount * kFeeBps) / BPS_DENOMINATOR;
-            rFee = (amount * rBps) / BPS_DENOMINATOR;
-            pFee = ((kFee + rFee) * matchingFeeBps) / BPS_DENOMINATOR;
+            kFee = (amount * kFeePpm) / PPM_DENOMINATOR;
+            rFee = (amount * rPpm) / PPM_DENOMINATOR;
+            pFee = ((kFee + rFee) * matchingFeePpm) / PPM_DENOMINATOR;
         }
         if (pFee > 0) token.safeTransfer(feeCollector, pFee);
         if (kFee > 0) token.safeTransfer(keeperRecipient, kFee);
@@ -852,8 +854,8 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     function _validateOrderParams(Order calldata order) private view {
         uint256 normalizedAmount = order.amountIn * (10 ** (18 - _decimalsOf(order.tokenIn)));
         if (normalizedAmount < minExecutionValue) revert ExecutionTooSmall();
-        if (order.referralFeeBps > maxReferralFeeBps) revert ReferralFeeTooHigh();
-        if (order.referralFeeBps > 0 && order.referrer == address(0)) revert ZeroAddress();
+        if (order.referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
+        if (order.referralFeePpm > 0 && order.referrer == address(0)) revert ZeroAddress();
         if (order.maker == address(0) || order.tokenIn == address(0) || order.tokenOut == address(0)) revert ZeroAddress();
         if (order.tokenIn == order.tokenOut) revert SameToken();
         order.makerTraits.validate();
@@ -875,16 +877,16 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
     ///      helper only adds fallback tiers when the maker left it 0.
     function _effectiveSlippage(Order calldata order) internal view returns (uint256) {
-        uint256 makerBps = order.makerTraits.maxSlippageBps();
-        if (makerBps != 0) return makerBps;
-        uint16 pairBps = pairDefaultSlippageBps[_pairKey(order.tokenIn, order.tokenOut)];
-        if (pairBps != 0) return pairBps;
-        return globalDefaultSlippageBps;
+        uint256 makerPpm = order.makerTraits.maxSlippagePpm();
+        if (makerPpm != 0) return makerPpm;
+        uint32 pairPpm = pairDefaultSlippagePpm[_pairKey(order.tokenIn, order.tokenOut)];
+        if (pairPpm != 0) return pairPpm;
+        return globalDefaultSlippagePpm;
     }
 
     function _isOrderReady(Order calldata order, uint256 currentPrice) internal view returns (bool) {
         if (order.triggerPrice == 0) return true;
-        uint256 band = (order.triggerPrice * triggerToleranceBps) / BPS_DENOMINATOR;
+        uint256 band = (order.triggerPrice * triggerTolerancePpm) / PPM_DENOMINATOR;
         if (order.makerTraits.isStopLoss()) {
             return currentPrice <= order.triggerPrice + band;
         } else {
@@ -900,11 +902,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             baseAmount = totalAmountIn / totalExecutions;
         }
 
-        uint16 flexibilityBps = data.flexibilityBps;
+        uint32 flexibilityPpm = data.flexibilityPpm;
         uint256 variation;
-        if (flexibilityBps > 0) {
+        if (flexibilityPpm > 0) {
             unchecked {
-                variation = (baseAmount * flexibilityBps) / BPS_DENOMINATOR;
+                variation = (baseAmount * flexibilityPpm) / PPM_DENOMINATOR;
             }
         }
 
@@ -923,7 +925,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             }
         }
 
-        if (flexibilityBps > 0) {
+        if (flexibilityPpm > 0) {
             unchecked {
                 return executionsCompleted % 2 == 0
                     ? baseAmount + variation
@@ -933,11 +935,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         return baseAmount;
     }
 
-    /// @dev Effective referral bps for an order: zero when no referrer is set, so
-    /// a referralFeeBps with nobody to pay is never reserved, never VAT-taxed and
+    /// @dev Effective referral ppm for an order: zero when no referrer is set, so
+    /// a referralFeePpm with nobody to pay is never reserved, never VAT-taxed and
     /// never stranded in the router. Mirrors the same guard in `swap()`.
-    function _orderReferralBps(Order calldata order) internal pure returns (uint16) {
-        return order.referrer == address(0) ? 0 : order.referralFeeBps;
+    function _orderReferralPpm(Order calldata order) internal pure returns (uint32) {
+        return order.referrer == address(0) ? 0 : order.referralFeePpm;
     }
 
     function _feeAdjustedAmount(Order calldata order, uint256 makingAmount) internal view returns (uint256 amountToSwap) {
@@ -945,7 +947,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         // Reserve the exact VAT fee total (keeper + referral + protocol) in tokenIn
         // so what stays in the router equals what _distributeFees transfers.
         (uint256 kf, uint256 rf, uint256 pf) =
-            _feeComponents(makingAmount, _currentKeeperFeeBps, _orderReferralBps(order));
+            _feeComponents(makingAmount, _currentKeeperFeePpm, _orderReferralPpm(order));
         unchecked { amountToSwap = makingAmount - kf - rf - pf; }
     }
 
@@ -993,38 +995,38 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         _tryPostHook(order.makerTraits.hasPostHook(), orderHash, maker, order.tokenIn, order.tokenOut, makingAmount, amountOut, adjustedAmountOut, surplusCaptured);
     }
 
-    /// @dev VAT-style fee model. The protocol fee is `protocolFeeBps`% OF the
+    /// @dev VAT-style fee model. The protocol fee is `protocolFeePpm`/1e6 OF the
     /// keeper+referral fees actually levied on the trade (like a value-added tax),
-    /// NOT a flat percentage of the trade amount. Example: keeper 20bps + referral
-    /// 10bps = 30bps of fees; at protocolFeeBps = 1000 (10%) the protocol fee is
-    /// 3bps of the trade. A trade with no keeper AND no referral therefore pays no
-    /// protocol fee. Returned components are all denominated in `amount`'s token.
-    /// Used by both `_distributeFees` (transfer) and `_feeAdjustedAmount`
-    /// (reserve-before-swap) so the reserved tokenIn always equals the transferred
-    /// fees — no dust, no shortfall.
-    function _feeComponents(uint256 amount, uint16 kFeeBps, uint16 rBps)
+    /// NOT a flat percentage of the trade amount. Example: keeper 2000 ppm (20bps)
+    /// + referral 1000 ppm (10bps) = 3000 ppm of fees; at protocolFeePpm = 100_000
+    /// (10%) the protocol fee is 300 ppm (3bps) of the trade. The 1e6 denominator
+    /// keeps the VAT representable for sub-10bps total fees (10% of e.g. 5 bps =
+    /// 0.5 bps = 50 ppm — an integer-bps system floors that to zero). A trade with
+    /// no keeper AND no referral pays no protocol fee. Returned components are all
+    /// denominated in `amount`'s token. Used by both `_distributeFees` (transfer)
+    /// and `_feeAdjustedAmount` (reserve-before-swap) so the reserved tokenIn
+    /// always equals the transferred fees — no dust, no shortfall.
+    function _feeComponents(uint256 amount, uint32 kFeePpm, uint32 rPpm)
         internal
         view
         returns (uint256 keeperFee, uint256 referralFee, uint256 protocolFee)
     {
         unchecked {
-            keeperFee = (amount * kFeeBps) / BPS_DENOMINATOR;
-            referralFee = (amount * rBps) / BPS_DENOMINATOR;
-            protocolFee = ((keeperFee + referralFee) * protocolFeeBps) / BPS_DENOMINATOR;
+            keeperFee = (amount * kFeePpm) / PPM_DENOMINATOR;
+            referralFee = (amount * rPpm) / PPM_DENOMINATOR;
+            protocolFee = ((keeperFee + referralFee) * protocolFeePpm) / PPM_DENOMINATOR;
         }
     }
 
-    /// @dev Direct-swap flavor of the VAT model: a direct swap has no keeper leg,
-    /// so the VAT base is the referral fee alone. No referrer => no referral fee
-    /// => no protocol fee (a plain direct swap is fee-free).
-    function _directSwapFees(uint256 amount, uint16 rBps)
+
+    function _directSwapFees(uint256 amount, uint32 rPpm)
         internal
         view
         returns (uint256 referralFee, uint256 protocolFee)
     {
         unchecked {
-            referralFee = (amount * rBps) / BPS_DENOMINATOR;
-            protocolFee = (referralFee * protocolFeeBps) / BPS_DENOMINATOR;
+            referralFee = (amount * rPpm) / PPM_DENOMINATOR;
+            protocolFee = (referralFee * protocolFeePpm) / PPM_DENOMINATOR;
         }
     }
 
@@ -1033,7 +1035,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 amount = feesInTokenIn ? makingAmount : amountOut;
 
         (uint256 keeperFee, uint256 referralFee, uint256 protocolFee) =
-            _feeComponents(amount, _currentKeeperFeeBps, _orderReferralBps(order));
+            _feeComponents(amount, _currentKeeperFeePpm, _orderReferralPpm(order));
 
         address feeToken = feesInTokenIn ? order.tokenIn : order.tokenOut;
 
@@ -1086,7 +1088,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 surplus;
         unchecked {
             surplus = amountOut - expectedOut;
-            surplusProtocolShare = (surplus * surplusSplitBps) / BPS_DENOMINATOR;
+            surplusProtocolShare = (surplus * surplusSplitPpm) / PPM_DENOMINATOR;
             adjustedAmountOut = amountOut - surplusProtocolShare;
         }
         if (surplusProtocolShare > 0) {
@@ -1162,46 +1164,46 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         emit PostHookGasLimitSet(gasLimit);
     }
 
-    function setTriggerToleranceBps(uint16 bps) external onlyOwnerOrManager {
-        if (bps > 1000) revert InvalidParams();
-        triggerToleranceBps = bps;
-        emit TriggerToleranceSet(bps);
+    function setTriggerTolerancePpm(uint32 ppm) external onlyOwnerOrManager {
+        if (ppm > 100_000) revert InvalidParams();
+        triggerTolerancePpm = ppm;
+        emit TriggerToleranceSet(ppm);
     }
 
     /// same value covers both (tokenA,tokenB) and (tokenB,tokenA).
-    function setPairDefaultSlippageBps(address tokenA, address tokenB, uint16 bps) external onlyOwnerOrManager {
+    function setPairDefaultSlippagePpm(address tokenA, address tokenB, uint32 ppm) external onlyOwnerOrManager {
         if (tokenA == address(0) || tokenB == address(0)) revert ZeroAddress();
-        if (bps > 1000) revert InvalidParams();
-        pairDefaultSlippageBps[_pairKey(tokenA, tokenB)] = bps;
-        emit PairDefaultSlippageSet(tokenA, tokenB, bps);
+        if (ppm > 100_000) revert InvalidParams();
+        pairDefaultSlippagePpm[_pairKey(tokenA, tokenB)] = ppm;
+        emit PairDefaultSlippageSet(tokenA, tokenB, ppm);
     }
 
-    function setGlobalDefaultSlippageBps(uint16 bps) external onlyOwnerOrManager {
-        if (bps > 1000) revert InvalidParams();
-        globalDefaultSlippageBps = bps;
-        emit GlobalDefaultSlippageSet(bps);
+    function setGlobalDefaultSlippagePpm(uint32 ppm) external onlyOwnerOrManager {
+        if (ppm > 100_000) revert InvalidParams();
+        globalDefaultSlippagePpm = ppm;
+        emit GlobalDefaultSlippageSet(ppm);
     }
     function setAllowedTarget(address target, bool allowed) external onlyOwnerOrManager { allowedTargets[target] = allowed; }
     function setGlobalKeeper(address keeper, bool status) external onlyOwnerOrManager { globalKeepers[keeper] = status; }
     function setTrustedKeeper(address keeper, bool status) external onlyOwnerOrManager { trustedKeepers[keeper] = status; }
     function setAuthorizedMatcher(address matcher, bool allowed) external onlyOwnerOrManager { authorizedMatchers[matcher] = allowed; emit MatcherAuthorized(matcher, allowed); }
-    /// @notice Set the VAT rate: the protocol fee charged as a percentage OF the
-    /// keeper+referral fees levied on each trade (1000 = 10%, max 10000 = 100%).
-    function setProtocolFee(uint16 feeBps, address collector) external onlyOwnerOrManager {
-        if (feeBps > BPS_DENOMINATOR) revert FeeTooHigh();
-        protocolFeeBps = feeBps;
+    /// @notice Set the VAT rate: the protocol fee charged as a fraction OF the
+    /// keeper+referral fees levied on each trade (100_000 = 10%, max 1_000_000 = 100%).
+    function setProtocolFee(uint32 feePpm, address collector) external onlyOwnerOrManager {
+        if (feePpm > PPM_DENOMINATOR) revert FeeTooHigh();
+        protocolFeePpm = feePpm;
         feeCollector = collector;
     }
-    function setMaxKeeperFee(uint16 maxBps) external onlyOwnerOrManager {
-        if (maxBps > 1000) revert FeeTooHigh();
-        maxKeeperFeeBps = maxBps;
+    function setMaxKeeperFee(uint32 maxPpm) external onlyOwnerOrManager {
+        if (maxPpm > 100_000) revert FeeTooHigh();
+        maxKeeperFeePpm = maxPpm;
     }
-    function setMaxReferralFee(uint16 feeBps) external onlyOwnerOrManager { if (feeBps > 1000) revert FeeTooHigh(); maxReferralFeeBps = feeBps; }
+    function setMaxReferralFee(uint32 feePpm) external onlyOwnerOrManager { if (feePpm > 100_000) revert FeeTooHigh(); maxReferralFeePpm = feePpm; }
     function setMinExecutionValue(uint256 value) external onlyOwnerOrManager { minExecutionValue = value; }
-    function setSurplusSplit(uint16 _orderSplitBps, uint16 _directSwapSplitBps) external onlyOwnerOrManager { if (_orderSplitBps > BPS_DENOMINATOR || _directSwapSplitBps > BPS_DENOMINATOR) revert SurplusSplitTooHigh(); surplusSplitBps = _orderSplitBps; }
+    function setSurplusSplit(uint32 _orderSplitPpm, uint32 _directSwapSplitPpm) external onlyOwnerOrManager { if (_orderSplitPpm > PPM_DENOMINATOR || _directSwapSplitPpm > PPM_DENOMINATOR) revert SurplusSplitTooHigh(); surplusSplitPpm = _orderSplitPpm; }
     function setGlobalSurplusEnabled(bool _enabled) external onlyOwnerOrManager { globalSurplusEnabled = _enabled; emit GlobalSurplusToggled(_enabled); }
-    /// @notice Set the matcher VAT rate: matchingFeeBps% OF the keeper+referral fees on matched legs (max 10000 = 100%).
-    function setMatchingFee(uint16 _matchingFeeBps) external onlyOwnerOrManager { if (_matchingFeeBps > BPS_DENOMINATOR) revert FeeTooHigh(); matchingFeeBps = _matchingFeeBps; }
+    /// @notice Set the matcher VAT rate: matchingFeePpm/1e6 OF the keeper+referral fees on matched legs (max 1_000_000 = 100%).
+    function setMatchingFee(uint32 _matchingFeePpm) external onlyOwnerOrManager { if (_matchingFeePpm > PPM_DENOMINATOR) revert FeeTooHigh(); matchingFeePpm = _matchingFeePpm; }
     function emergencyWithdraw(address token, address to, uint256 amount) external onlyOwnerOrManager { if (to == address(0)) revert ZeroAddress(); token.safeTransfer(to, amount); emit EmergencyWithdrawal(token, to, amount); }
 
     function DOMAIN_SEPARATOR() external view returns(bytes32) { return _domainSeparator(); }

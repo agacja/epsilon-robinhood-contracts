@@ -8,7 +8,7 @@ pragma solidity 0.8.28;
  * 
  * Bits   0-39  (40 bits): nonce                  - Order nonce for cancellation
  * Bits  40-79  (40 bits): deadline               - Expiry timestamp (0 = no expiry)
- * Bits  80-119 (40 bits): maxSlippageBps         - Max slippage (0-10000 basis points)
+ * Bits  80-119 (40 bits): maxSlippagePpm         - Max slippage (0-1000000 ppm; 1 bps = 100 ppm)
  * Bits 120-223 (104 bits): Reserved
  * 
  * Bits 224-255 (32 bits): FLAGS
@@ -61,7 +61,7 @@ library TraitsLib {
         return (MakerTraits.unwrap(self) >> DEADLINE_OFFSET) & DEADLINE_MASK;
     }
 
-    function maxSlippageBps(MakerTraits self) internal pure returns (uint256) {
+    function maxSlippagePpm(MakerTraits self) internal pure returns (uint256) {
         return (MakerTraits.unwrap(self) >> MAX_SLIPPAGE_OFFSET) & MAX_SLIPPAGE_MASK;
     }
 
@@ -115,7 +115,7 @@ library TraitsLib {
     function validate(MakerTraits self) internal pure {
         if (self.useBitInvalidator() && self.allowMultipleFills()) revert InvalidTraitsCombination();
         if (self.isTrailing() && !self.useBitInvalidator()) revert InvalidTraitsCombination();
-        if (self.isStopLoss() && self.maxSlippageBps() > 5000) revert InvalidTraitsCombination();
+        if (self.isStopLoss() && self.maxSlippagePpm() > 500_000) revert InvalidTraitsCombination();
     }
 
     /* ========== BUILDER FUNCTIONS ========== */
@@ -126,13 +126,13 @@ library TraitsLib {
     function buildLimitOrder(
         uint256 _nonce,
         uint256 _deadline,
-        uint256 _maxSlippageBps,
+        uint256 _maxSlippagePpm,
         bool _isStopLoss,
         bool _trustKeeper
     ) internal pure returns (MakerTraits) {
         uint256 packed = (_nonce & NONCE_MASK) << NONCE_OFFSET
             | (_deadline & DEADLINE_MASK) << DEADLINE_OFFSET
-            | (_maxSlippageBps & MAX_SLIPPAGE_MASK) << MAX_SLIPPAGE_OFFSET
+            | (_maxSlippagePpm & MAX_SLIPPAGE_MASK) << MAX_SLIPPAGE_OFFSET
             | FLAG_USE_BIT_INVALIDATOR;
         
         if (_isStopLoss) {
@@ -152,12 +152,12 @@ library TraitsLib {
     function buildDCAOrder(
         uint256 _nonce,
         uint256 _deadline,
-        uint256 _maxSlippageBps,
+        uint256 _maxSlippagePpm,
         bool _trustKeeper
     ) internal pure returns (MakerTraits) {
         uint256 packed = (_nonce & NONCE_MASK) << NONCE_OFFSET
             | (_deadline & DEADLINE_MASK) << DEADLINE_OFFSET
-            | (_maxSlippageBps & MAX_SLIPPAGE_MASK) << MAX_SLIPPAGE_OFFSET
+            | (_maxSlippagePpm & MAX_SLIPPAGE_MASK) << MAX_SLIPPAGE_OFFSET
             | FLAG_ALLOW_MULTIPLE_FILLS;
         
         if (_trustKeeper) {
@@ -173,12 +173,12 @@ library TraitsLib {
     function buildTrailingStop(
         uint256 _nonce,
         uint256 _deadline,
-        uint256 _maxSlippageBps,
+        uint256 _maxSlippagePpm,
         bool _trustKeeper
     ) internal pure returns (MakerTraits) {
         uint256 packed = (_nonce & NONCE_MASK) << NONCE_OFFSET
             | (_deadline & DEADLINE_MASK) << DEADLINE_OFFSET
-            | (_maxSlippageBps & MAX_SLIPPAGE_MASK) << MAX_SLIPPAGE_OFFSET
+            | (_maxSlippagePpm & MAX_SLIPPAGE_MASK) << MAX_SLIPPAGE_OFFSET
             | FLAG_IS_TRAILING
             | FLAG_USE_BIT_INVALIDATOR;
         
@@ -194,11 +194,11 @@ library TraitsLib {
      */
     function buildOneClick(
         uint256 _nonce,
-        uint256 _maxSlippageBps,
+        uint256 _maxSlippagePpm,
         bool _trustKeeper
     ) internal pure returns (MakerTraits) {
         uint256 packed = (_nonce & NONCE_MASK) << NONCE_OFFSET
-            | (_maxSlippageBps & MAX_SLIPPAGE_MASK) << MAX_SLIPPAGE_OFFSET
+            | (_maxSlippagePpm & MAX_SLIPPAGE_MASK) << MAX_SLIPPAGE_OFFSET
             | FLAG_USE_BIT_INVALIDATOR;
         
         if (_trustKeeper) {
@@ -214,7 +214,7 @@ library TraitsLib {
     function buildCustom(
         uint256 _nonce,
         uint256 _deadline,
-        uint256 _maxSlippageBps,
+        uint256 _maxSlippagePpm,
         bool _useBitInvalidator,
         bool _isStopLoss,
         bool _isTrailing,
@@ -227,7 +227,7 @@ library TraitsLib {
     ) internal pure returns (MakerTraits) {
         uint256 packed = (_nonce & NONCE_MASK) << NONCE_OFFSET
             | (_deadline & DEADLINE_MASK) << DEADLINE_OFFSET
-            | (_maxSlippageBps & MAX_SLIPPAGE_MASK) << MAX_SLIPPAGE_OFFSET;
+            | (_maxSlippagePpm & MAX_SLIPPAGE_MASK) << MAX_SLIPPAGE_OFFSET;
 
         if (_useBitInvalidator) packed |= FLAG_USE_BIT_INVALIDATOR;
         if (_isStopLoss) packed |= FLAG_IS_STOP_LOSS;

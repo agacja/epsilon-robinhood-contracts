@@ -9,7 +9,7 @@ import {IERC20Metadata} from "openzeppelin-contracts/contracts/token/ERC20/exten
 interface IEpsilonTWAPOracle {
     function isTWAPAvailable(address tokenIn, address tokenOut) external view returns (bool);
     function getTWAPPrice(address tokenIn, address tokenOut) external view returns (uint256);
-    function validateSwapOutput(address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut, uint256 maxSlippageBps) external view;
+    function validateSwapOutput(address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut, uint256 maxSlippagePpm) external view;
     function validateSpotVsTWAP(address tokenIn, address tokenOut) external view;
 }
 
@@ -19,12 +19,13 @@ interface IEpsilonTWAPOracle {
 ///      to its existing behavior when this isn't wired up.
 interface IEpsilonOracleComposer {
     function getDerivedPrice(address tokenIn, address tokenOut) external view returns (uint256 price, address intermediate);
-    function derivedPriceSlippageBpsBonus() external view returns (uint16);
+    function derivedPriceSlippagePpmBonus() external view returns (uint32);
 }
 
 contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     
-    uint256 private constant BPS_DENOMINATOR = 10000;
+    // PPM (1e6) denominator — matches EpsilonRouter (1 bps = 100 ppm).
+    uint256 private constant PPM_DENOMINATOR = 1_000_000;
     
     address public router;
     
@@ -45,7 +46,7 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     mapping(bytes32 => bool) public pairPrefersTWAP;
     
     // Default settings
-    uint16 public maxSlippageBps = 300;
+    uint32 public maxSlippagePpm = 30_000; // 300 bps
     uint32 public maxPriceStaleness = 120;
     
  
@@ -66,7 +67,7 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     event TWAPOracleSet(address indexed oracle);
     event OracleComposerSet(address indexed composer);
     event FeedIdSet(address indexed token, bytes32 feedId);
-    event MaxSlippageSet(uint16 bps);
+    event MaxSlippageSet(uint32 ppm);
     event MaxPriceStalenessSet(uint32 seconds_);
     event PairOraclePreferenceSet(address indexed tokenA, address indexed tokenB, bool preferTWAP);
     
@@ -126,10 +127,10 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         }
     }
 
-    function setMaxSlippage(uint16 _maxSlippageBps) external onlyOwner {
-        if (_maxSlippageBps > 1000) revert MaxSlippageTooHigh();
-        maxSlippageBps = _maxSlippageBps;
-        emit MaxSlippageSet(_maxSlippageBps);
+    function setMaxSlippage(uint32 _maxSlippagePpm) external onlyOwner {
+        if (_maxSlippagePpm > 100_000) revert MaxSlippageTooHigh();
+        maxSlippagePpm = _maxSlippagePpm;
+        emit MaxSlippageSet(_maxSlippagePpm);
     }
     
     function setMaxPriceStaleness(uint32 _seconds) external onlyOwner {
@@ -298,7 +299,7 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         uint256 maxSlippageOverride = pendingMaxSlippageOverride;
         bool isStopLoss = pendingIsStopLoss;
 
-        uint256 maxSlippage = maxSlippageOverride > 0 ? maxSlippageOverride : maxSlippageBps;
+        uint256 maxSlippage = maxSlippageOverride > 0 ? maxSlippageOverride : maxSlippagePpm;
         if (isStopLoss) maxSlippage = maxSlippage * 2;
 
         (bool useRedstone, bool useTWAP) = _selectOracle(tokenIn, tokenOut);
@@ -319,13 +320,13 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
                 // Add extra slippage tolerance to compensate for compound oracle
                 // error across two hops. Composition is mathematically the
                 // product of two independent oracle reads, so noise compounds.
-                uint16 bonus = oracleComposer.derivedPriceSlippageBpsBonus();
+                uint32 bonus = oracleComposer.derivedPriceSlippagePpmBonus();
                 uint256 effectiveSlippage = maxSlippage + bonus;
-                if (effectiveSlippage > BPS_DENOMINATOR) effectiveSlippage = BPS_DENOMINATOR;
+                if (effectiveSlippage > PPM_DENOMINATOR) effectiveSlippage = PPM_DENOMINATOR;
 
                 uint256 unitIn = 10 ** IERC20Metadata(tokenIn).decimals();
                 uint256 expectedOut = FullMath.mulDiv(amountIn, derivedPrice, unitIn);
-                uint256 minAcceptable = FullMath.mulDiv(expectedOut, BPS_DENOMINATOR - effectiveSlippage, BPS_DENOMINATOR);
+                uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - effectiveSlippage, PPM_DENOMINATOR);
                 if (amountOut < minAcceptable) revert SlippageTooHigh();
                 return;
             }
@@ -382,7 +383,7 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
             );
         }
         
-        uint256 minAcceptable = FullMath.mulDiv(expectedOut, BPS_DENOMINATOR - maxSlippage, BPS_DENOMINATOR);
+        uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - maxSlippage, PPM_DENOMINATOR);
         
         if (amountOut < minAcceptable) revert SlippageTooHigh();
     }

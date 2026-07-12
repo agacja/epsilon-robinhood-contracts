@@ -10,13 +10,13 @@ interface IEpsilonTWAPOracle {
     function isTWAPAvailable(address tokenIn, address tokenOut) external view returns (bool);
     function getTWAPPrice(address tokenIn, address tokenOut) external view returns (uint256);
     function tryGetTWAPPrice(address tokenIn, address tokenOut) external view returns (uint256);
-    function validateSwapOutput(address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut, uint256 maxSlippageBps) external view;
+    function validateSwapOutput(address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut, uint256 maxSlippagePpm) external view;
     function validateSpotVsTWAP(address tokenIn, address tokenOut) external view;
 }
 
 interface IEpsilonOracleComposer {
     function getDerivedPrice(address tokenIn, address tokenOut) external view returns (uint256 price, address intermediate);
-    function derivedPriceSlippageBpsBonus() external view returns (uint16);
+    function derivedPriceSlippagePpmBonus() external view returns (uint32);
 }
 
 /// @title  ChainlinkPriceVerifier — Robinhood Chain drop-in replacement for EpsilonPriceVerifier
@@ -54,7 +54,8 @@ interface IEpsilonOracleComposer {
 ///       SSTORE after the port) — hot path is direct-args views now.
 contract ChainlinkPriceVerifier is Ownable {
 
-    uint256 private constant BPS_DENOMINATOR = 10000;
+    // PPM (1e6) denominator — matches EpsilonRouter (1 bps = 100 ppm).
+    uint256 private constant PPM_DENOMINATOR = 1_000_000;
     uint256 private constant PRICE_SCALE = 1e18; // internal normalised USD scale
 
     address public router;
@@ -83,7 +84,7 @@ contract ChainlinkPriceVerifier is Ownable {
     /// @notice Oracle preference per pair (true = prefer TWAP, false = prefer Chainlink).
     mapping(bytes32 => bool) public pairPrefersTWAP;
 
-    uint16 public maxSlippageBps = 300;
+    uint32 public maxSlippagePpm = 30_000; // 300 bps
     /// @notice Fallback staleness when a feed has no explicit heartbeat set.
     ///         PORT: was 120s for RedStone; Chainlink heartbeats are much longer.
     uint32 public defaultMaxStaleness = 86400; // 24h — TODO tighten per feed
@@ -101,7 +102,7 @@ contract ChainlinkPriceVerifier is Ownable {
     event ChainlinkEnabledSet(bool enabled);
     event ChainlinkFeedSet(address indexed token, address indexed aggregator);
     event FeedMaxStalenessSet(address indexed token, uint32 seconds_);
-    event MaxSlippageSet(uint16 bps);
+    event MaxSlippageSet(uint32 ppm);
     event DefaultMaxStalenessSet(uint32 seconds_);
     event SequencerUptimeFeedSet(address indexed feed, uint256 gracePeriod);
     event PairOraclePreferenceSet(address indexed tokenA, address indexed tokenB, bool preferTWAP);
@@ -166,10 +167,10 @@ contract ChainlinkPriceVerifier is Ownable {
         emit FeedMaxStalenessSet(token, seconds_);
     }
 
-    function setMaxSlippage(uint16 _maxSlippageBps) external onlyOwner {
-        if (_maxSlippageBps > 1000) revert MaxSlippageTooHigh();
-        maxSlippageBps = _maxSlippageBps;
-        emit MaxSlippageSet(_maxSlippageBps);
+    function setMaxSlippage(uint32 _maxSlippagePpm) external onlyOwner {
+        if (_maxSlippagePpm > 100_000) revert MaxSlippageTooHigh();
+        maxSlippagePpm = _maxSlippagePpm;
+        emit MaxSlippageSet(_maxSlippagePpm);
     }
 
     function setDefaultMaxStaleness(uint32 _seconds) external onlyOwner {
@@ -335,7 +336,7 @@ contract ChainlinkPriceVerifier is Ownable {
         uint256 maxSlippageOverride,
         bool isStopLoss
     ) external view {
-        uint256 maxSlippage = maxSlippageOverride > 0 ? maxSlippageOverride : maxSlippageBps;
+        uint256 maxSlippage = maxSlippageOverride > 0 ? maxSlippageOverride : maxSlippagePpm;
         if (isStopLoss) maxSlippage = maxSlippage * 2;
 
         (bool useChainlink, bool useTWAP) = _selectOracle(tokenIn, tokenOut);
@@ -353,13 +354,13 @@ contract ChainlinkPriceVerifier is Ownable {
         if (address(oracleComposer) != address(0)) {
             (uint256 derivedPrice, ) = oracleComposer.getDerivedPrice(tokenIn, tokenOut);
             if (derivedPrice > 0) {
-                uint16 bonus = oracleComposer.derivedPriceSlippageBpsBonus();
+                uint32 bonus = oracleComposer.derivedPriceSlippagePpmBonus();
                 uint256 effectiveSlippage = maxSlippage + bonus;
-                if (effectiveSlippage > BPS_DENOMINATOR) effectiveSlippage = BPS_DENOMINATOR;
+                if (effectiveSlippage > PPM_DENOMINATOR) effectiveSlippage = PPM_DENOMINATOR;
 
                 uint256 unitIn = 10 ** IERC20Metadata(tokenIn).decimals();
                 uint256 expectedOut = FullMath.mulDiv(amountIn, derivedPrice, unitIn);
-                uint256 minAcceptable = FullMath.mulDiv(expectedOut, BPS_DENOMINATOR - effectiveSlippage, BPS_DENOMINATOR);
+                uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - effectiveSlippage, PPM_DENOMINATOR);
                 if (amountOut < minAcceptable) revert SlippageTooHigh();
                 return;
             }
@@ -393,7 +394,7 @@ contract ChainlinkPriceVerifier is Ownable {
             expectedOut = FullMath.mulDiv(amountIn, pIn18, pOut18 * decimalAdjustment);
         }
 
-        uint256 minAcceptable = FullMath.mulDiv(expectedOut, BPS_DENOMINATOR - maxSlippage, BPS_DENOMINATOR);
+        uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - maxSlippage, PPM_DENOMINATOR);
         if (amountOut < minAcceptable) revert SlippageTooHigh();
     }
 

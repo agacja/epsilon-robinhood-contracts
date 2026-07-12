@@ -13,5 +13,7 @@ struct Order {
     uint256 triggerPrice;
     MakerTraits makerTraits;
     address referrer;
-    uint16 referralFeeBps;
+    // PPM (1e6 denominator; 1 bps = 100 ppm) — wider than bps so sub-bps
+    // referral fees stay representable on low-margin (RWA) pairs.
+    uint32 referralFeePpm;
 }

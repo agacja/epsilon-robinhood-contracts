@@ -48,14 +48,15 @@ interface IUniswapV3Factory {
 contract EpsilonTWAPOracleV2 is Ownable {
     using EnumerableSetLib for EnumerableSetLib.AddressSet;
 
-    uint256 private constant BPS_DENOMINATOR = 10000;
+    // PPM (1e6) denominator — matches EpsilonRouter (1 bps = 100 ppm).
+    uint256 private constant PPM_DENOMINATOR = 1_000_000;
 
     /// @notice V3-compatible factories searched during auto-discovery.
     /// @dev Solady EnumerableSetLib packs small sets (≤3) into a single slot.
     EnumerableSetLib.AddressSet private _factories;
 
     uint32 public twapPeriod = 300;
-    uint24 public maxDeviationBps = 200;
+    uint32 public maxDeviationPpm = 20_000; // 2% default
     uint16 public minObservationCardinality = 10;
     uint128 public minLiquidity = 1e18;
 
@@ -68,7 +69,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
     event FactoryAdded(address indexed factory, uint256 indexed index);
     event FactoryRemoved(address indexed factory);
     event TWAPPeriodSet(uint32 period);
-    event MaxDeviationSet(uint24 bps);
+    event MaxDeviationSet(uint32 ppm);
     event FeeTierPreferenceSet(uint24[] feeTiers);
     event PairPoolOverrideSet(address indexed token0, address indexed token1, address pool);
     event PairMinLiquiditySet(address indexed token0, address indexed token1, uint128 minLiq);
@@ -134,10 +135,10 @@ contract EpsilonTWAPOracleV2 is Ownable {
         emit TWAPPeriodSet(_period);
     }
 
-    function setMaxDeviation(uint24 _bps) external onlyOwner {
-        if (_bps == 0 || _bps > 1000) revert InvalidDeviation();
-        maxDeviationBps = _bps;
-        emit MaxDeviationSet(_bps);
+    function setMaxDeviation(uint32 _ppm) external onlyOwner {
+        if (_ppm == 0 || _ppm > 100_000) revert InvalidDeviation();
+        maxDeviationPpm = _ppm;
+        emit MaxDeviationSet(_ppm);
     }
 
     function setFeeTierPreference(uint24[] calldata _feeTiers) external onlyOwner {
@@ -345,7 +346,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
         if (cardinality < 2) revert TWAPNotAvailable();
 
         uint160 sqrtPriceX96TWAP = _getSqrtPriceX96TWAP(poolContract);
-        if (_calculateDeviationBps(sqrtPriceX96Spot, sqrtPriceX96TWAP) > maxDeviationBps) {
+        if (_calculateDeviationPpm(sqrtPriceX96Spot, sqrtPriceX96TWAP) > maxDeviationPpm) {
             revert TWAPDeviationTooHigh();
         }
     }
@@ -355,7 +356,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
         address tokenOut,
         uint256 amountIn,
         uint256 amountOut,
-        uint256 maxSlippageBps
+        uint256 maxSlippagePpm
     ) external view {
         address pool = getBestPool(tokenIn, tokenOut);
         if (pool == address(0)) revert PoolNotFound();
@@ -366,7 +367,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
 
         if (cardinality >= 2) {
             sqrtPriceX96TWAP = _getSqrtPriceX96TWAP(poolContract);
-            if (_calculateDeviationBps(sqrtPriceX96Spot, sqrtPriceX96TWAP) > maxDeviationBps) {
+            if (_calculateDeviationPpm(sqrtPriceX96Spot, sqrtPriceX96TWAP) > maxDeviationPpm) {
                 revert TWAPDeviationTooHigh();
             }
         } else {
@@ -376,7 +377,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
         uint256 twapPrice = _priceFromSqrtX96(sqrtPriceX96TWAP, tokenIn, tokenOut);
         uint256 unitIn = 10 ** IERC20Metadata(tokenIn).decimals();
         uint256 expectedOut = FullMath.mulDiv(amountIn, twapPrice, unitIn);
-        uint256 minAcceptable = FullMath.mulDiv(expectedOut, BPS_DENOMINATOR - maxSlippageBps, BPS_DENOMINATOR);
+        uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - maxSlippagePpm, PPM_DENOMINATOR);
 
         if (amountOut < minAcceptable) revert TWAPDeviationTooHigh();
     }
@@ -386,7 +387,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
     function checkDeviation(address tokenIn, address tokenOut) external view returns (
         uint160 spotSqrtPrice,
         uint160 twapSqrtPrice,
-        uint256 deviationBps,
+        uint256 deviationPpm,
         bool isWithinLimit
     ) {
         address pool = getBestPool(tokenIn, tokenOut);
@@ -398,8 +399,8 @@ contract EpsilonTWAPOracleV2 is Ownable {
         if (cardinality < 2) return (spotSqrtPrice, 0, 0, false);
 
         twapSqrtPrice = _getSqrtPriceX96TWAP(poolContract);
-        deviationBps = _calculateDeviationBps(spotSqrtPrice, twapSqrtPrice);
-        isWithinLimit = deviationBps <= maxDeviationBps;
+        deviationPpm = _calculateDeviationPpm(spotSqrtPrice, twapSqrtPrice);
+        isWithinLimit = deviationPpm <= maxDeviationPpm;
     }
 
     function sqrtPriceX96ToPrice(uint160 sqrtPriceX96) external pure returns (uint256 price) {
@@ -423,11 +424,11 @@ contract EpsilonTWAPOracleV2 is Ownable {
         return TickMath.getSqrtRatioAtTick(meanTick);
     }
 
-    function _calculateDeviationBps(uint160 sqrtPrice1, uint160 sqrtPrice2) internal pure returns (uint256) {
+    function _calculateDeviationPpm(uint160 sqrtPrice1, uint160 sqrtPrice2) internal pure returns (uint256) {
         uint256 price1 = FullMath.mulDiv(uint256(sqrtPrice1), uint256(sqrtPrice1), 1 << 96);
         uint256 price2 = FullMath.mulDiv(uint256(sqrtPrice2), uint256(sqrtPrice2), 1 << 96);
 
         (uint256 larger, uint256 smaller) = price1 > price2 ? (price1, price2) : (price2, price1);
-        return FullMath.mulDiv(larger - smaller, BPS_DENOMINATOR, larger);
+        return FullMath.mulDiv(larger - smaller, PPM_DENOMINATOR, larger);
     }
 }
