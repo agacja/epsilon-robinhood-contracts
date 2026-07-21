@@ -86,6 +86,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     error NotOwnerOrManager();
     error EmptyRoutes();
     error RouteAmountMismatch();
+    error TotalFeeTooHigh();
 
     struct SwapRoutes {
         address[] targets;
@@ -159,6 +160,17 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     address[] public fallbackOracles;
     uint256 public minExecutionValue = 1e18; // ~$1 equivalent, normalized to 18 decimals
 
+    // v7.1 — direct-swap fee split at source. `referralFeePpm` (paid to
+    // `referrer`, in practice the program FeeVault) carries the program share;
+    // `aggregationFeePpm` is our revenue, paid inline to this collector.
+    // Owner-set; a zero collector disables the aggregation leg (the fee legs
+    // must never depend on external config being live).
+    address public aggregationFeeCollector;
+    // Cap on referralFeePpm + aggregationFeePpm per swap — protects users from
+    // a malicious/buggy frontend serving absurd rates. 2% default (2x the
+    // intended launch ceiling).
+    uint32 public maxTotalFeePpm = 20_000;
+
     mapping(address => bool) public allowedTargets;
     mapping(address => bool) public globalKeepers;
     mapping(address => bool) public trustedKeepers;
@@ -201,13 +213,18 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     event Unpaused(address account);
     event PriceVerifierSet(address indexed verifier);
     event DesignatedKeeperSet(bytes32 indexed orderHash, address indexed keeper);
-    event Swapped(address indexed user, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut);
+    /// @dev v7.1: fee legs are part of the event so the platform can index
+    /// collected fees without calldata archaeology. `feeToken` is tokenIn or
+    /// tokenOut depending on the fee side; fees are denominated in it.
+    event Swapped(address indexed user, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, address referrer, uint256 referralFee, uint256 aggregationFee, address feeToken);
     event SurplusCaptured(bytes32 indexed orderHash, address indexed token, uint256 surplusAmount, uint256 protocolShare, uint256 userShare);
     event PostHookExecuted(bytes32 indexed orderHash, address indexed hookAddress, bool success);
     event PostHookSet(bytes32 indexed orderHash, address indexed hookAddress);
     event GlobalSurplusToggled(bool enabled);
     event MatcherAuthorized(address indexed matcher, bool allowed);
     event ManagerSet(address indexed manager);
+    event AggregationFeeCollectorSet(address indexed collector);
+    event MaxTotalFeePpmSet(uint32 ppm);
 
     modifier onlyOwnerOrManager() {
         if (msg.sender != owner() && msg.sender != manager) revert NotOwnerOrManager();
@@ -603,6 +620,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         bool unwrapOut,
         address referrer,
         uint32 referralFeePpm,
+        uint32 aggregationFeePpm,
         bool takeFeesInTokenIn,
         SwapRoutes calldata routes,
         IPermit2.PermitTransferFrom calldata permit,
@@ -611,20 +629,24 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (amountIn == 0) revert SwapWithZeroAmount();
         if (tokenIn == tokenOut) revert SameToken();
         if (referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
+        if (uint256(referralFeePpm) + aggregationFeePpm > maxTotalFeePpm) revert TotalFeeTooHigh();
         uint256 n = routes.targets.length;
         if (n == 0) revert EmptyRoutes();
         if (n != routes.callDatas.length || n != routes.amounts.length) revert LengthMismatch();
 
-        // No referrer => no referral fee => no VAT protocol fee (fee-free swap).
+        // No referrer => no referral fee => no VAT protocol fee. The
+        // aggregation leg (v7.1, our revenue) is independent of the referrer,
+        // but a zero collector disables it so nothing is ever stranded.
         uint32 rPpm = referrer == address(0) ? 0 : referralFeePpm;
+        uint32 aPpm = aggregationFeeCollector == address(0) ? 0 : aggregationFeePpm;
 
         // When fees are taken in tokenIn they are reserved off `amountIn` before
         // the swap, so only amountToSwap is routed. When taken in tokenOut,
         // amountToSwap == amountIn and fees come off the output.
-        uint256 referralFee; uint256 protocolFee; uint256 amountToSwap;
+        uint256 referralFee; uint256 protocolFee; uint256 aggregationFee; uint256 amountToSwap;
         if (takeFeesInTokenIn) {
-            (referralFee, protocolFee) = _directSwapFees(amountIn, rPpm);
-            unchecked { amountToSwap = amountIn - referralFee - protocolFee; }
+            (referralFee, protocolFee, aggregationFee) = _directSwapFees(amountIn, rPpm, aPpm);
+            unchecked { amountToSwap = amountIn - referralFee - protocolFee - aggregationFee; }
         } else {
             amountToSwap = amountIn;
         }
@@ -656,11 +678,12 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             tokenIn.safeTransferFrom(msg.sender, address(this), amountIn);
         }
 
-        // tokenIn-side fees: transfer the reserved portion. rPpm guarantees a
-        // referrer is set whenever referralFee > 0.
+        // tokenIn-side fees: transfer the reserved portion. rPpm/aPpm guarantee
+        // a recipient is set whenever the corresponding fee > 0.
         if (takeFeesInTokenIn) {
             if (protocolFee > 0) tokenIn.safeTransfer(feeCollector, protocolFee);
             if (referralFee > 0) tokenIn.safeTransfer(referrer, referralFee);
+            if (aggregationFee > 0) tokenIn.safeTransfer(aggregationFeeCollector, aggregationFee);
         }
 
         uint256 balBefore = tokenOut.balanceOf(address(this));
@@ -679,14 +702,16 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         // swap with minAmountOut=0 could strand the pulled amountIn in the router.
         if (grossOut == 0) revert InvalidAmount();
 
-        // tokenOut-side fees: take referral + VAT protocol fee off the output.
+        // tokenOut-side fees: take referral + VAT protocol + aggregation fee
+        // off the output.
         if (takeFeesInTokenIn) {
             amountOut = grossOut;
         } else {
-            (referralFee, protocolFee) = _directSwapFees(grossOut, rPpm);
+            (referralFee, protocolFee, aggregationFee) = _directSwapFees(grossOut, rPpm, aPpm);
             if (protocolFee > 0) tokenOut.safeTransfer(feeCollector, protocolFee);
             if (referralFee > 0) tokenOut.safeTransfer(referrer, referralFee);
-            unchecked { amountOut = grossOut - referralFee - protocolFee; }
+            if (aggregationFee > 0) tokenOut.safeTransfer(aggregationFeeCollector, aggregationFee);
+            unchecked { amountOut = grossOut - referralFee - protocolFee - aggregationFee; }
         }
         if (amountOut < minAmountOut) revert InsufficientOutput();
 
@@ -695,7 +720,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         } else {
             tokenOut.safeTransfer(msg.sender, amountOut);
         }
-        emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, amountOut);
+        emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, amountOut, referrer, referralFee, aggregationFee, takeFeesInTokenIn ? tokenIn : tokenOut);
     }
 
     modifier onlyAuthorizedMatcher() {
@@ -1019,14 +1044,18 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     }
 
 
-    function _directSwapFees(uint256 amount, uint32 rPpm)
+    /// @dev Direct-swap fee legs, all on the same base and side. The VAT
+    /// protocol fee is derived from the referral leg only (its historical
+    /// semantics); the v7.1 aggregation leg is additive and independent.
+    function _directSwapFees(uint256 amount, uint32 rPpm, uint32 aPpm)
         internal
         view
-        returns (uint256 referralFee, uint256 protocolFee)
+        returns (uint256 referralFee, uint256 protocolFee, uint256 aggregationFee)
     {
         unchecked {
             referralFee = (amount * rPpm) / PPM_DENOMINATOR;
             protocolFee = (referralFee * protocolFeePpm) / PPM_DENOMINATOR;
+            aggregationFee = (amount * aPpm) / PPM_DENOMINATOR;
         }
     }
 
@@ -1199,6 +1228,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         maxKeeperFeePpm = maxPpm;
     }
     function setMaxReferralFee(uint32 feePpm) external onlyOwnerOrManager { if (feePpm > 100_000) revert FeeTooHigh(); maxReferralFeePpm = feePpm; }
+    /// @notice v7.1: recipient of the direct-swap aggregation fee leg. Zero
+    /// address disables the leg (aggregationFeePpm is then ignored).
+    function setAggregationFeeCollector(address collector) external onlyOwnerOrManager { aggregationFeeCollector = collector; emit AggregationFeeCollectorSet(collector); }
+    /// @notice v7.1: cap on referralFeePpm + aggregationFeePpm per swap (max 10% = 100_000 ppm).
+    function setMaxTotalFeePpm(uint32 ppm) external onlyOwnerOrManager { if (ppm > 100_000) revert FeeTooHigh(); maxTotalFeePpm = ppm; emit MaxTotalFeePpmSet(ppm); }
     function setMinExecutionValue(uint256 value) external onlyOwnerOrManager { minExecutionValue = value; }
     function setSurplusSplit(uint32 _orderSplitPpm, uint32 _directSwapSplitPpm) external onlyOwnerOrManager { if (_orderSplitPpm > PPM_DENOMINATOR || _directSwapSplitPpm > PPM_DENOMINATOR) revert SurplusSplitTooHigh(); surplusSplitPpm = _orderSplitPpm; }
     function setGlobalSurplusEnabled(bool _enabled) external onlyOwnerOrManager { globalSurplusEnabled = _enabled; emit GlobalSurplusToggled(_enabled); }
