@@ -24,7 +24,7 @@ interface IWNative {
 /// 3. `remit`   — allocator sweeps residue (dust, expired claims, rounding)
 ///    to treasury.
 ///
-/// EIP-712 payload (must match platform/src/workers/conversion.ts):
+/// EIP-712 payload (must match platform-go/cmd/platform/conversion.go):
 ///   ConversionBatch(Call[] calls, address[] approveTokens,
 ///                   uint256 minUsdgOut, uint64 deadline, uint256 nonce)
 ///   Call(address target, bytes data)
@@ -100,7 +100,10 @@ contract FeeVault is EIP712, Ownable, ReentrancyGuard {
     }
 
     constructor(address router, address usdg, address wnative, address _conversionSigner, address _treasury) {
-        if (router == address(0) || usdg == address(0) || wnative == address(0)) revert ZeroAddress();
+        if (
+            router == address(0) || usdg == address(0) || wnative == address(0) || _conversionSigner == address(0)
+                || _treasury == address(0)
+        ) revert ZeroAddress();
         _initializeOwner(msg.sender);
         ROUTER = router;
         USDG = usdg;

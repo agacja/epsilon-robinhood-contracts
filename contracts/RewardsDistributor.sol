@@ -5,6 +5,7 @@ import {Ownable} from "solady/auth/Ownable.sol";
 import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
 import {ReentrancyGuardTransient as ReentrancyGuard} from "solady/utils/ReentrancyGuardTransient.sol";
 import {MerkleProofLib} from "solady/utils/MerkleProofLib.sol";
+import {SafeCastLib} from "solady/utils/SafeCastLib.sol";
 
 /// @notice Merkle-claim distributor for the Epsilon referral program.
 /// Single token (USDG), generic distribution rounds ("epochs"): the weekly
@@ -12,7 +13,7 @@ import {MerkleProofLib} from "solady/utils/MerkleProofLib.sol";
 /// to a root with an off-chain-assigned `epochId` and a `kind` discriminator.
 /// Multiple rounds can be open concurrently; `claimMany` spans them all.
 ///
-/// Leaf layout (MUST match platform/src/merkle/tree.ts):
+/// Leaf layout (MUST match platform-go/cmd/platform/merkle.go):
 ///   leaf = keccak256(abi.encode(uint256 epochId, address account,
 ///                               uint8 kind, uint256 usdgAmount))
 /// Pair hashing is commutative/sorted (OpenZeppelin/solady MerkleProof-compatible).
@@ -44,6 +45,11 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
         bytes32 merkleRoot;
         uint64 postedAt;
         uint64 claimDeadline; // 0 = no deadline
+        /// @dev Snapshot of `postedAt + rootDelay` taken at postRoot time. All
+        /// claimability / voidability / replacement checks compare against THIS,
+        /// never against the live `rootDelay`, so mutating `rootDelay` can never
+        /// retroactively re-open (or accelerate) an already-posted epoch.
+        uint64 claimableAt;
     }
 
     struct ClaimInput {
@@ -63,6 +69,8 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
     /// @notice Platform ops key allowed to post roots (rotatable).
     address public rootPoster;
     /// @notice Timelock before a posted root becomes claimable (disputes window).
+    /// @dev Applies to FUTURE postings only: each epoch snapshots
+    /// `claimableAt = postedAt + rootDelay` at postRoot time (see Epoch struct).
     uint256 public rootDelay;
     /// @notice Where expired unclaimed funds are recovered to (FeeVault or treasury).
     address public recoveryAddress;
@@ -108,13 +116,19 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
     function postRoot(uint256 epochId, bytes32 root, uint64 claimDeadline) external onlyRootPoster {
         if (root == bytes32(0)) revert InvalidRoot();
         Epoch storage e = epochs[epochId];
-        if (e.merkleRoot != bytes32(0) && block.timestamp >= e.postedAt + rootDelay) {
+        // Finality is judged against the claimableAt SNAPSHOT taken when the
+        // existing root was posted — not the live rootDelay — so a later
+        // setRootDelay can never re-open a finalized epoch for replacement.
+        if (e.merkleRoot != bytes32(0) && block.timestamp >= e.claimableAt) {
             revert RootAlreadyClaimable();
         }
-        if (claimDeadline != 0 && claimDeadline <= block.timestamp + rootDelay) revert InvalidDeadline();
+        // A replacement within the window gets a FRESH dispute window.
+        uint64 claimableAt = SafeCastLib.toUint64(block.timestamp + rootDelay);
+        if (claimDeadline != 0 && claimDeadline <= claimableAt) revert InvalidDeadline();
         e.merkleRoot = root;
         e.postedAt = uint64(block.timestamp);
         e.claimDeadline = claimDeadline;
+        e.claimableAt = claimableAt;
         emit RootPosted(epochId, root, uint64(block.timestamp), claimDeadline);
     }
 
@@ -123,7 +137,7 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
     function voidRoot(uint256 epochId) external onlyOwner {
         Epoch storage e = epochs[epochId];
         if (e.merkleRoot == bytes32(0)) revert RootNotPosted();
-        if (block.timestamp >= e.postedAt + rootDelay) revert RootNotVoidable();
+        if (block.timestamp >= e.claimableAt) revert RootNotVoidable();
         delete epochs[epochId];
         emit RootVoided(epochId);
     }
@@ -155,7 +169,7 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
         Epoch storage e = epochs[epochId];
         bytes32 root = e.merkleRoot;
         if (root == bytes32(0)) revert RootNotPosted();
-        if (block.timestamp < e.postedAt + rootDelay) revert NotYetClaimable();
+        if (block.timestamp < e.claimableAt) revert NotYetClaimable();
         uint64 deadline = e.claimDeadline;
         if (deadline != 0 && block.timestamp > deadline) revert ClaimWindowClosed();
 
@@ -195,6 +209,10 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
         emit RootPosterSet(poster);
     }
 
+    /// @notice Set the dispute window for FUTURE root postings. Already-posted
+    /// epochs keep the `claimableAt` snapshotted when their root was posted:
+    /// raising the delay cannot re-open a finalized epoch for void/replacement,
+    /// and lowering it cannot accelerate an epoch's claimability.
     function setRootDelay(uint256 delay) external onlyOwner {
         rootDelay = delay;
         emit RootDelaySet(delay);
