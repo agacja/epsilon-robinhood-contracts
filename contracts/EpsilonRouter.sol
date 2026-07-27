@@ -138,10 +138,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     // 1 bps = 100 ppm). PPM replaced bps so the VAT protocol fee stays
     // representable when the total fee is small (10% of a sub-10bps fee is a
     // fraction of a bps — an integer-bps system floors it to zero).
-    // VAT rate: protocol fee = protocolFeePpm/1e6 OF the keeper+referral fees
-    // levied (NOT a flat % of the trade). 100_000 = 10%: keeper 20bps (2000 ppm)
-    // + referral 10bps (1000 ppm) => protocol adds 3bps (300 ppm).
-    // Range 0..1_000_000 (0..100% of fees).
+    // VAT rate: protocol fee = protocolFeePpm/1e6 OF the fees levied (NOT a flat
+    // % of the trade). For orders/matched fills the base is keeper+referral; for
+    // direct swaps it is the aggregation leg (see _directSwapFees). 100_000 =
+    // 10%: e.g. keeper 20bps (2000 ppm) + referral 10bps (1000 ppm) => protocol
+    // adds 3bps (300 ppm). Range 0..1_000_000 (0..100% of fees).
     uint32 public protocolFeePpm = 100_000;
     uint32 public maxKeeperFeePpm = 50_000;  // 5% cap — keeper cannot pass more than this
     uint32 public maxReferralFeePpm = 10_000; // 1%
@@ -162,7 +163,8 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
     // v7.1 — direct-swap fee split at source. `referralFeePpm` (paid to
     // `referrer`, in practice the program FeeVault) carries the program share;
-    // `aggregationFeePpm` is our revenue, paid inline to this collector.
+    // `aggregationFeePpm` is our revenue, paid inline to this collector, and is
+    // the base for the direct-swap VAT protocol fee (protocolFeePpm of it).
     // Owner-set; a zero collector disables the aggregation leg (the fee legs
     // must never depend on external config being live).
     address public aggregationFeeCollector;
@@ -634,9 +636,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (n == 0) revert EmptyRoutes();
         if (n != routes.callDatas.length || n != routes.amounts.length) revert LengthMismatch();
 
-        // No referrer => no referral fee => no VAT protocol fee. The
-        // aggregation leg (v7.1, our revenue) is independent of the referrer,
-        // but a zero collector disables it so nothing is ever stranded.
+        // No referrer => no referral fee (the referral leg is passed through
+        // untaxed). The aggregation leg (v7.1, our revenue) is independent of
+        // the referrer and carries the VAT protocol fee; a zero collector
+        // disables it so nothing is ever stranded.
         uint32 rPpm = referrer == address(0) ? 0 : referralFeePpm;
         uint32 aPpm = aggregationFeeCollector == address(0) ? 0 : aggregationFeePpm;
 
@@ -1045,8 +1048,8 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
 
     /// @dev Direct-swap fee legs, all on the same base and side. The VAT
-    /// protocol fee is derived from the referral leg only (its historical
-    /// semantics); the v7.1 aggregation leg is additive and independent.
+    /// protocol fee is derived from the aggregation leg (our revenue); the
+    /// referral leg is passed through untaxed.
     function _directSwapFees(uint256 amount, uint32 rPpm, uint32 aPpm)
         internal
         view
@@ -1054,8 +1057,8 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     {
         unchecked {
             referralFee = (amount * rPpm) / PPM_DENOMINATOR;
-            protocolFee = (referralFee * protocolFeePpm) / PPM_DENOMINATOR;
             aggregationFee = (amount * aPpm) / PPM_DENOMINATOR;
+            protocolFee = (aggregationFee * protocolFeePpm) / PPM_DENOMINATOR;
         }
     }
 
