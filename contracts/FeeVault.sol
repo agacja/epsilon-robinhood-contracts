@@ -12,6 +12,13 @@ interface IWNative {
     function deposit() external payable;
 }
 
+/// @dev RewardsDistributor funding hook: `fund` pulls the USDG and attributes
+/// it to the epoch, which is what makes the distributor's expiry recovery
+/// unable to touch other epochs' money.
+interface IRewardsDistributor {
+    function fund(uint256 epochId, uint256 usdgAmount) external;
+}
+
 /// @notice Referral-program fee custody. The universal `referrer` for every
 /// Epsilon fill: a token box with three controlled exits and no per-fill logic.
 ///
@@ -21,8 +28,10 @@ interface IWNative {
 ///    deadline). Approvals are granted inside convert for exactly the signed
 ///    tokens and reset to 0 afterwards. Native balance is auto-wrapped.
 /// 2. `allocate` — allocator moves settled USDG to the RewardsDistributor.
-/// 3. `remit`   — allocator sweeps residue (dust, expired claims, rounding)
-///    to treasury.
+/// 3. `remit` / `remitUsdg` — allocator sweeps residue to treasury. USDG only
+///    moves by explicit amount (it backs pending claim rounds); other tokens
+///    and native sweep by balance. Exits 2-3 work while paused: pause stops
+///    `convert`, never the way out.
 ///
 /// EIP-712 payload (must match platform-go/cmd/platform/conversion.go):
 ///   ConversionBatch(Call[] calls, address[] approveTokens,
@@ -40,6 +49,8 @@ contract FeeVault is EIP712, Ownable, ReentrancyGuard {
     error NotAllocator();
     error ZeroAddress();
     error ContractPaused();
+    error UsdgNeedsExplicitAmount();
+    error RenounceDisabled();
 
     struct Call {
         address target;
@@ -80,7 +91,7 @@ contract FeeVault is EIP712, Ownable, ReentrancyGuard {
     bool private _paused;
 
     event Converted(uint256 indexed nonce, uint256 usdgOut);
-    event Allocated(uint256 usdgAmount);
+    event Allocated(uint256 indexed epochId, uint256 usdgAmount);
     event Remitted(address indexed token, uint256 amount);
     event ConversionSignerSet(address indexed signer);
     event DistributorSet(address indexed distributor);
@@ -200,19 +211,37 @@ contract FeeVault is EIP712, Ownable, ReentrancyGuard {
     // ALLOCATION / REMITTANCE
     // ============================================================
 
-    /// @notice Move settled USDG (a posted root's total) to the distributor.
-    function allocate(uint256 usdgAmount) external onlyAllocator nonReentrant whenNotPaused {
+    /// @notice Fund an epoch on the distributor with settled USDG. Routed
+    /// through `fund` (not a bare transfer) so the money is ATTRIBUTED to the
+    /// epoch on-chain — the distributor's expiry recovery returns only an
+    /// epoch's own unclaimed funding, which is what makes a recovery unable to
+    /// take other epochs' USDG.
+    /// @dev Deliberately NOT `whenNotPaused`: allocate/remit are the vault's
+    /// only exits, and both destinations are owner-configured org addresses.
+    /// Pause halts `convert` (the external-call surface); it must never be able
+    /// to trap funds — a paused vault with a lost owner key would otherwise be
+    /// bricked forever (unpause is onlyOwner).
+    function allocate(uint256 epochId, uint256 usdgAmount) external onlyAllocator nonReentrant {
         if (distributor == address(0)) revert ZeroAddress();
-        USDG.safeTransfer(distributor, usdgAmount);
-        emit Allocated(usdgAmount);
+        USDG.safeApprove(distributor, usdgAmount);
+        IRewardsDistributor(distributor).fund(epochId, usdgAmount);
+        emit Allocated(epochId, usdgAmount);
     }
 
     /// @notice Sweep listed token balances (and any native balance) to treasury.
-    function remit(address[] calldata tokens) external onlyAllocator nonReentrant whenNotPaused {
+    /// @dev USDG is refused here: it is the claim-backing asset, and between a
+    /// conversion landing and the manual `allocate` the vault's USDG balance IS
+    /// a posted round's funding. A full-balance sweep would necessarily take it
+    /// (there is no amount parameter), so the documented "remit residue" op
+    /// would collide with any round in that window. USDG residue moves through
+    /// `remitUsdg` with an explicit amount instead. Callable while paused (see
+    /// `allocate`).
+    function remit(address[] calldata tokens) external onlyAllocator nonReentrant {
         if (treasury == address(0)) revert ZeroAddress();
         uint256 n = tokens.length;
         for (uint256 i; i < n;) {
             address token = tokens[i];
+            if (token == USDG) revert UsdgNeedsExplicitAmount();
             uint256 bal = token.balanceOf(address(this));
             if (bal > 0) {
                 token.safeTransfer(treasury, bal);
@@ -225,6 +254,17 @@ contract FeeVault is EIP712, Ownable, ReentrancyGuard {
             treasury.safeTransferETH(nativeBal);
             emit Remitted(address(0), nativeBal);
         }
+    }
+
+    /// @notice Remit an EXPLICIT amount of USDG residue (expired recoveries,
+    /// rounding remainders) to treasury. No full-balance form exists for USDG
+    /// by design — the operator must state how much is residue, so a sweep can
+    /// never silently take a round's un-allocated funding. Callable while
+    /// paused (see `allocate`).
+    function remitUsdg(uint256 amount) external onlyAllocator nonReentrant {
+        if (treasury == address(0)) revert ZeroAddress();
+        USDG.safeTransfer(treasury, amount);
+        emit Remitted(USDG, amount);
     }
 
     // ============================================================
@@ -267,5 +307,12 @@ contract FeeVault is EIP712, Ownable, ReentrancyGuard {
 
     function isPaused() external view returns (bool) {
         return _paused;
+    }
+
+    /// @notice Disabled: an ownerless vault could never unpause, rotate the
+    /// conversion signer, or update treasury/distributor. Ownership moves only
+    /// via solady's two-step handover (request/complete) or transferOwnership.
+    function renounceOwnership() public payable override {
+        revert RenounceDisabled();
     }
 }
