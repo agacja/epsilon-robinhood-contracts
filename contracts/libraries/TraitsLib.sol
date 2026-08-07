@@ -1,29 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-/**
- * @title MakerTraits
- * @notice Gas-optimized packed order parameters in a single uint256
- * @dev Bit layout (256 bits total):
- * 
- * Bits   0-39  (40 bits): nonce                  - Order nonce for cancellation
- * Bits  40-79  (40 bits): deadline               - Expiry timestamp (0 = no expiry)
- * Bits  80-119 (40 bits): maxSlippagePpm         - Max slippage (0-1000000 ppm; 1 bps = 100 ppm)
- * Bits 120-223 (104 bits): Reserved
- * 
- * Bits 224-255 (32 bits): FLAGS
- *   Bit 224: useBitInvalidator        - Use bit invalidator vs remaining
- *   Bit 225: isStopLoss               - Is stop loss (vs take profit)
- *   Bit 226: isTrailing               - Is trailing stop order
- *   Bit 227: allowMultipleFills       - Allow multiple fills (DCA)
- *   Bit 228: trustKeeper              - Trust the keeper (skip TWAP check)
- *   Bit 229: takeFeesInTokenIn        - Take fees in input token (default: fees in output)
- *   Bit 230: surplusEnabled           - Enable surplus capture (positive slippage sharing)
- *   Bit 231: hasPostHook              - Order has a post-execution hook
- *   Bit 232: unwrapWeth               - Unwrap WETH output to native ETH before paying receiver
- *   Bits 233-255: Reserved for future use
- */
-
+/// @title MakerTraits
+/// @notice Order parameters packed in one uint256; bit layout defined by the constants below.
 type MakerTraits is uint256;
 
 library TraitsLib {
@@ -50,6 +29,7 @@ library TraitsLib {
     uint256 private constant FLAG_SURPLUS_ENABLED = 1 << 230;
     uint256 private constant FLAG_HAS_POST_HOOK = 1 << 231;
     uint256 private constant FLAG_UNWRAP_WETH = 1 << 232;
+    uint256 private constant FLAG_STRICT_TRIGGER_FLOOR = 1 << 233;
 
     /* ========== GETTERS ========== */
 
@@ -99,10 +79,14 @@ library TraitsLib {
         return MakerTraits.unwrap(self) & FLAG_HAS_POST_HOOK != 0;
     }
 
-    /// @notice If set, the router unwraps WETH proceeds to native ETH before
-    /// delivering to the receiver. Only meaningful when order.tokenOut == WETH.
+    /// @notice Unwrap WETH proceeds to native ETH; only meaningful when tokenOut == WETH.
     function unwrapWeth(MakerTraits self) internal pure returns (bool) {
         return MakerTraits.unwrap(self) & FLAG_UNWRAP_WETH != 0;
+    }
+
+    /// @notice Stop-LIMIT: signed floor binds even on oracle fills; no-op for non-stops.
+    function strictTriggerFloor(MakerTraits self) internal pure returns (bool) {
+        return MakerTraits.unwrap(self) & FLAG_STRICT_TRIGGER_FLOOR != 0;
     }
 
     /* ========== VALIDATION ========== */
@@ -120,9 +104,6 @@ library TraitsLib {
 
     /* ========== BUILDER FUNCTIONS ========== */
 
-    /**
-     * @notice Create traits for a regular limit order (take profit / stop loss)
-     */
     function buildLimitOrder(
         uint256 _nonce,
         uint256 _deadline,
@@ -142,13 +123,29 @@ library TraitsLib {
         if (_trustKeeper) {
             packed |= FLAG_TRUST_KEEPER;
         }
-        
+
         return MakerTraits.wrap(packed);
     }
 
-    /**
-     * @notice Create traits for a DCA order
-     */
+    function buildLimitOrder(
+        uint256 _nonce,
+        uint256 _deadline,
+        uint256 _maxSlippagePpm,
+        bool _isStopLoss,
+        bool _trustKeeper,
+        bool _strictTriggerFloor
+    ) internal pure returns (MakerTraits) {
+        uint256 packed = MakerTraits.unwrap(
+            buildLimitOrder(_nonce, _deadline, _maxSlippagePpm, _isStopLoss, _trustKeeper)
+        );
+
+        if (_strictTriggerFloor) {
+            packed |= FLAG_STRICT_TRIGGER_FLOOR;
+        }
+
+        return MakerTraits.wrap(packed);
+    }
+
     function buildDCAOrder(
         uint256 _nonce,
         uint256 _deadline,
@@ -167,9 +164,6 @@ library TraitsLib {
         return MakerTraits.wrap(packed);
     }
 
-    /**
-     * @notice Create traits for a trailing stop order
-     */
     function buildTrailingStop(
         uint256 _nonce,
         uint256 _deadline,
@@ -185,13 +179,28 @@ library TraitsLib {
         if (_trustKeeper) {
             packed |= FLAG_TRUST_KEEPER;
         }
-        
+
         return MakerTraits.wrap(packed);
     }
 
-    /**
-     * @notice Create traits for a one-click trade (immediate execution)
-     */
+    function buildTrailingStop(
+        uint256 _nonce,
+        uint256 _deadline,
+        uint256 _maxSlippagePpm,
+        bool _trustKeeper,
+        bool _strictTriggerFloor
+    ) internal pure returns (MakerTraits) {
+        uint256 packed = MakerTraits.unwrap(
+            buildTrailingStop(_nonce, _deadline, _maxSlippagePpm, _trustKeeper)
+        );
+
+        if (_strictTriggerFloor) {
+            packed |= FLAG_STRICT_TRIGGER_FLOOR;
+        }
+
+        return MakerTraits.wrap(packed);
+    }
+
     function buildOneClick(
         uint256 _nonce,
         uint256 _maxSlippagePpm,
@@ -208,9 +217,6 @@ library TraitsLib {
         return MakerTraits.wrap(packed);
     }
 
-    /**
-     * @notice Create custom traits with full control
-     */
     function buildCustom(
         uint256 _nonce,
         uint256 _deadline,

@@ -5,23 +5,9 @@ interface IERC1271 {
     function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4);
 }
 
-/// @notice Deployless universal signature validator (ERC-6492 reference
-/// behavior). NEVER deployed on-chain: the platform embeds this contract's
-/// CREATION bytecode in an eth_call with `to: null`; the constructor validates
-/// and force-returns a single byte (0x01 valid / 0x00 invalid) as the "runtime
-/// code", which the node hands back as the call result.
-///
-/// Validation order:
-///   1. ERC-6492 wrapped (…magic suffix): unwrap (factory, factoryCalldata,
-///      innerSig); if the signer has no code yet, execute the factory deploy
-///      inside this simulated call (counterfactual smart accounts — e.g. a
-///      Privy/4337 account before its first user operation).
-///   2. Signer has code → ERC-1271 isValidSignature, accept 0x1626ba7e.
-///   3. Else → plain ecrecover (EOA).
-///
-/// Consumed by platform-go/cmd/platform/identity_sig.go (embedded creation
-/// bytecode — regenerate with `forge build` and copy
-/// out/UniversalSigValidator.sol/UniversalSigValidator.json .bytecode.object).
+/// @notice Deployless ERC-6492 validator: never deployed — creation bytecode rides an
+/// eth_call (to: null) and the constructor force-returns 0x01/0x00 as "runtime code".
+/// Consumed by platform-go/cmd/platform/identity_sig.go; regenerate via forge build.
 contract UniversalSigValidator {
     bytes32 private constant ERC6492_SUFFIX =
         0x6492649264926492649264926492649264926492649264926492649264926492;
@@ -39,15 +25,14 @@ contract UniversalSigValidator {
         if (signature.length >= 32) {
             bytes32 suffix;
             assembly {
-                // Last 32 bytes of the payload.
+                // last 32 bytes of the payload
                 suffix := mload(add(signature, mload(signature)))
             }
             if (suffix == ERC6492_SUFFIX) {
                 (address factory, bytes memory factoryCalldata, bytes memory inner) =
                     abi.decode(_prefix(signature, signature.length - 32), (address, bytes, bytes));
                 if (signer.code.length == 0) {
-                    // Counterfactual wallet: deploy it inside the simulation.
-                    // Result deliberately unchecked — the 1271 call decides.
+                    // counterfactual wallet: deploy inside the simulation; the 1271 call decides
                     (bool deployOk,) = factory.call(factoryCalldata);
                     deployOk;
                 }

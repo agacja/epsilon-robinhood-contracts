@@ -34,14 +34,12 @@ interface IUniswapV3Factory {
 }
 
 /// @title EpsilonTWAPOracle
-/// @notice Standalone TWAP oracle for price validation using Uniswap V3
-/// @dev Can be used as primary oracle or fallback when Redstone feeds unavailable
+/// @notice Standalone Uniswap V3 TWAP oracle.
 contract EpsilonTWAPOracle is Ownable {
-    
+
     // PPM (1e6) denominator — matches EpsilonRouter (1 bps = 100 ppm).
     uint256 private constant PPM_DENOMINATOR = 1_000_000;
 
-    // Uniswap V3 Factory (Base mainnet)
     IUniswapV3Factory public immutable factory;
 
     /// @notice TWAP observation period in seconds
@@ -83,8 +81,7 @@ contract EpsilonTWAPOracle is Ownable {
     constructor(address _factory) {
         _initializeOwner(msg.sender);
         factory = IUniswapV3Factory(_factory);
-        
-        // Default fee tier preference: 500 (0.05%), 3000 (0.3%), 10000 (1%)
+
         feeTierPreference.push(500);
         feeTierPreference.push(3000);
         feeTierPreference.push(10000);
@@ -136,19 +133,16 @@ contract EpsilonTWAPOracle is Ownable {
     /// @notice Get the best available pool for a token pair
     function getBestPool(address tokenIn, address tokenOut) public view returns (address pool) {
         (address token0, address token1) = tokenIn < tokenOut ? (tokenIn, tokenOut) : (tokenOut, tokenIn);
-        
-        // Check override first
+
         bytes32 pairKey = keccak256(abi.encodePacked(token0, token1));
         pool = pairPoolOverride[pairKey];
         if (pool != address(0)) {
             return pool;
         }
-        
-        // Auto-discover best pool
+
         for (uint256 i = 0; i < feeTierPreference.length; i++) {
             pool = factory.getPool(token0, token1, feeTierPreference[i]);
             if (pool != address(0)) {
-                // Check if pool has enough observation history and liquidity
                 IUniswapV3Pool poolContract = IUniswapV3Pool(pool);
                 (, , , uint16 observationCardinality, , , ) = poolContract.slot0();
                 uint128 liquidity = poolContract.liquidity();
@@ -168,7 +162,6 @@ contract EpsilonTWAPOracle is Ownable {
     }
     
     /// @notice Get TWAP price - amount of tokenOut for 1 tokenIn (in tokenOut's smallest unit)
-    /// @return price The TWAP price (e.g., for WETH->USDC: ~2500000000 = 2500 USDC in 6 decimals)
     function getTWAPPrice(address tokenIn, address tokenOut) external view returns (uint256 price) {
         address pool = getBestPool(tokenIn, tokenOut);
         if (pool == address(0)) revert PoolNotFound();
@@ -212,17 +205,14 @@ contract EpsilonTWAPOracle is Ownable {
         uint8 decimalsIn = IERC20Metadata(tokenIn).decimals();
 
         if (tokenIn == token0) {
-            // Pool stores token1/token0, multiply by 10^decimalsIn to convert from wei ratio
             price = FullMath.mulDiv(priceX192, 10 ** decimalsIn, uint256(1) << 192);
         } else {
-            // Need to invert: pool stores token1/token0 but we want token0/token1
             price = FullMath.mulDiv(uint256(1) << 192, 10 ** decimalsIn, priceX192);
         }
 
         if (price == 0) revert InvalidPrice();
     }
-    
- 
+
     function validateSpotVsTWAP(address tokenIn, address tokenOut) external view {
         address pool = getBestPool(tokenIn, tokenOut);
         if (pool == address(0)) revert PoolNotFound();
@@ -250,24 +240,20 @@ contract EpsilonTWAPOracle is Ownable {
     ) external view {
         address pool = getBestPool(tokenIn, tokenOut);
         if (pool == address(0)) revert PoolNotFound();
-        
-        // First validate spot vs TWAP
+
         IUniswapV3Pool poolContract = IUniswapV3Pool(pool);
         (uint160 sqrtPriceX96Spot, , , uint16 observationCardinality, , , ) = poolContract.slot0();
-        
+
         if (observationCardinality >= 2) {
             uint160 sqrtPriceX96TWAP = _getSqrtPriceX96TWAP(poolContract);
             uint256 deviation = _calculateDeviationPpm(sqrtPriceX96Spot, sqrtPriceX96TWAP);
             if (deviation > maxDeviationPpm) revert TWAPDeviationTooHigh();
         }
-        
-        // Then validate amountOut against expected from TWAP
+
         uint256 twapPrice = this.getTWAPPrice(tokenIn, tokenOut);
 
         uint8 decimalsIn = IERC20Metadata(tokenIn).decimals();
 
-        // twapPrice = tokenOut amount for 1 tokenIn (in tokenOut's smallest units)
-        // expectedOut = amountIn * twapPrice / 10^decimalsIn
         uint256 expectedOut = FullMath.mulDiv(amountIn, twapPrice, 10 ** decimalsIn);
         
         uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - maxSlippagePpm, PPM_DENOMINATOR);

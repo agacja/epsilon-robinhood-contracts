@@ -10,10 +10,12 @@ struct Order {
     address tokenIn;
     address tokenOut;
     uint256 amountIn;
+    /// @notice Trigger in oracle price units (tokenOut units per whole tokenIn); oracle-only.
     uint256 triggerPrice;
+    /// @notice Raw tokenOut floor for full amountIn (0 = none); no decimals read at fill.
+    uint256 triggerAmountOut;
     MakerTraits makerTraits;
     address referrer;
-    // PPM (1e6 denominator; 1 bps = 100 ppm) — wider than bps so sub-bps
-    // referral fees stay representable on low-margin (RWA) pairs.
+    // ppm (1 bps = 100 ppm) so sub-bps referral fees stay representable
     uint32 referralFeePpm;
 }

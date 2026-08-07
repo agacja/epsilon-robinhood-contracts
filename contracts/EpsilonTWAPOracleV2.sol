@@ -33,18 +33,7 @@ interface IUniswapV3Factory {
 }
 
 /// @title EpsilonTWAPOracleV2
-/// @notice Multi-factory TWAP oracle. Drop-in replacement for EpsilonTWAPOracle.
-/// @dev External ABI preserved for compatibility with EpsilonPriceVerifier and
-///      off-chain consumers (broken-pairs detector, frontend). New capabilities
-///      vs V1:
-///        - Multiple Uniswap V3-compatible factories (Uniswap, AlienBase V3, Pancake V3, etc.)
-///        - Auto-discovery picks the deepest qualifying pool across all factories
-///        - Per-pair minLiquidity override (decimal-aware tuning per pair)
-///        - Explicit pool-override path takes priority over auto-discovery
-///        - Error selectors unchanged so existing revert decoder keeps working
-///
-///      V2-only pairs (no V3 pool exists anywhere) are NOT supported. For those,
-///      a separate off-chain attestation system is the right approach.
+/// @notice Multi-factory TWAP oracle; drop-in for EpsilonTWAPOracle (ABI preserved).
 contract EpsilonTWAPOracleV2 is Ownable {
     using EnumerableSetLib for EnumerableSetLib.AddressSet;
 
@@ -52,7 +41,6 @@ contract EpsilonTWAPOracleV2 is Ownable {
     uint256 private constant PPM_DENOMINATOR = 1_000_000;
 
     /// @notice V3-compatible factories searched during auto-discovery.
-    /// @dev Solady EnumerableSetLib packs small sets (≤3) into a single slot.
     EnumerableSetLib.AddressSet private _factories;
 
     uint32 public twapPeriod = 300;
@@ -77,7 +65,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
     event MinLiquiditySet(uint128 liquidity);
 
     // ============ ERRORS ============
-    // Selectors match V1 so the keeper's revert decoder keeps recognizing them.
+    // selectors match V1 so the keeper's revert decoder keeps recognizing them
     error InvalidTWAPPeriod();
     error InvalidDeviation();
     error PoolNotFound();
@@ -181,7 +169,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
         (address token0, address token1) = tokenIn < tokenOut ? (tokenIn, tokenOut) : (tokenOut, tokenIn);
         bytes32 pairKey = keccak256(abi.encodePacked(token0, token1));
 
-        // Explicit override always wins — trusted by owner, no liquidity check.
+        // explicit override always wins — trusted by owner, no liquidity check
         pool = pairPoolOverride[pairKey];
         if (pool != address(0)) {
             return pool;
@@ -225,23 +213,17 @@ contract EpsilonTWAPOracleV2 is Ownable {
     function isTWAPAvailable(address tokenIn, address tokenOut) external view returns (bool) {
         address pool = getBestPool(tokenIn, tokenOut);
         if (pool == address(0)) return false;
-        // Span-aware: cardinality (getBestPool's floor) does NOT imply the ring
-        // buffer covers twapPeriod. On ~100ms blocks an actively-traded pool
-        // writes an observation nearly every block, so e.g. cardinality 500 can
-        // span only ~50s — observe([300,0]) would revert "OLD" despite the pool
-        // "qualifying". Report available only when the oldest stored observation
-        // is at least twapPeriod old.
+        // cardinality does not imply span ≥ twapPeriod; fast blocks make observe() revert OLD
         return _observationSpanCovers(IUniswapV3Pool(pool), twapPeriod);
     }
 
-    /// @dev True when observe([period, 0]) will not revert "OLD": the oldest
-    ///      initialized observation in the pool's ring buffer is >= period old.
+    /// @dev True when observe([period, 0]) will not revert "OLD".
     function _observationSpanCovers(IUniswapV3Pool pool, uint32 period) internal view returns (bool) {
         (, , uint16 index, uint16 cardinality, , , ) = pool.slot0();
         if (cardinality < 2) return false;
         (uint32 oldestTs, , , bool initialized) = pool.observations((uint256(index) + 1) % cardinality);
         if (!initialized) {
-            // Buffer not fully wrapped yet — the oldest observation is slot 0.
+            // buffer not fully wrapped yet — the oldest observation is slot 0
             (oldestTs, , , ) = pool.observations(0);
         }
         return block.timestamp >= uint256(oldestTs) + period;
@@ -255,13 +237,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
         price = _computeTWAPPrice(IUniswapV3Pool(pool), tokenIn, tokenOut);
     }
 
-    /// @notice Non-reverting variant of getTWAPPrice. Returns 0 when no pool
-    ///         exists or the price computation would otherwise revert.
-    ///         Used by the OracleComposer to try multiple intermediates without
-    ///         paying try-catch overhead on the hot path.
-    /// @dev 0 is a safe sentinel — a price of 0 is never valid in a swap
-    ///      context (infinite slippage). Same pattern as Chainlink callers
-    ///      that check `answer > 0` from `latestRoundData`.
+    /// @notice Non-reverting getTWAPPrice; returns 0 when unavailable.
     function tryGetTWAPPrice(address tokenIn, address tokenOut)
         external
         view
@@ -271,19 +247,10 @@ contract EpsilonTWAPOracleV2 is Ownable {
         if (pool == address(0)) return 0;
 
         IUniswapV3Pool p = IUniswapV3Pool(pool);
-        // Need cardinality >= 2 for observe() to work. If lower, signal
-        // unavailable — composer will try the next intermediate.
         (, , , uint16 cardinality, , , ) = p.slot0();
         if (cardinality < 2) return 0;
 
-        // PORT/FIX: cardinality >= 2 does NOT guarantee observe([twapPeriod,0])
-        // succeeds — it reverts "OLD" when the observation buffer spans less than
-        // twapPeriod (common on a fast L2 for freshly-seeded / low-history pools),
-        // and _priceFromSqrtX96 reverts on a zero price. This is the documented
-        // "returns 0 when the computation would otherwise revert" variant, so those
-        // reverts MUST be swallowed to the 0 sentinel, else they propagate through
-        // the composer into validateSwapOutput and revert the whole fill. try/catch
-        // needs an external call, hence the self-call to computeTWAPPriceExternal.
+        // try/catch needs an external call — self-call swallows OLD/zero-price reverts to 0
         try this.computeTWAPPriceExternal(pool, tokenIn, tokenOut) returns (uint256 p_) {
             price = p_;
         } catch {
@@ -291,8 +258,26 @@ contract EpsilonTWAPOracleV2 is Ownable {
         }
     }
 
-    /// @dev External self-call target for tryGetTWAPPrice's try/catch (try/catch
-    ///      only wraps external calls). Not intended for direct use.
+    /// @notice pool != 0 with price 0 means configured-but-broken, not unpriced.
+    function tryGetTWAPPriceWithPool(address tokenIn, address tokenOut)
+        external
+        view
+        returns (uint256 price, address pool)
+    {
+        pool = getBestPool(tokenIn, tokenOut);
+        if (pool == address(0)) return (0, address(0));
+
+        (, , , uint16 cardinality, , , ) = IUniswapV3Pool(pool).slot0();
+        if (cardinality < 2) return (0, pool);
+
+        try this.computeTWAPPriceExternal(pool, tokenIn, tokenOut) returns (uint256 p) {
+            price = p;
+        } catch {
+            price = 0;
+        }
+    }
+
+    /// @dev Self-call target for tryGetTWAPPrice's try/catch.
     function computeTWAPPriceExternal(address pool, address tokenIn, address tokenOut)
         external
         view

@@ -13,10 +13,7 @@ interface IEpsilonTWAPOracle {
     function validateSpotVsTWAP(address tokenIn, address tokenOut) external view;
 }
 
-/// @dev derive a price for a pair that
-///      has no direct oracle by composing two oracle reads via a registered
-///      intermediate (WETH/USDC). Optional dependency — verifier falls back
-///      to its existing behavior when this isn't wired up.
+/// @dev Optional composed-price dependency; verifier falls back when unset.
 interface IEpsilonOracleComposer {
     function getDerivedPrice(address tokenIn, address tokenOut) external view returns (uint256 price, address intermediate);
     function derivedPriceSlippagePpmBonus() external view returns (uint32);
@@ -32,11 +29,7 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     /// @notice TWAP oracle for fallback
     IEpsilonTWAPOracle public twapOracle;
 
-    /// @notice Optional on-chain composition adapter.
-    ///         When set, pairs without a direct oracle path can still be priced
-    ///         by composing through a registered intermediate (e.g. WETH, USDC).
-    ///         When zero, verifier falls back to its existing behavior
-    ///         (validateSwapOutput silently passes, getRedstonePrice reverts).
+    /// @notice Optional composition adapter; zero = disabled.
     IEpsilonOracleComposer public oracleComposer;
 
     /// @notice Redstone feed IDs per token
@@ -48,12 +41,8 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     // Default settings
     uint32 public maxSlippagePpm = 30_000; // 300 bps
     uint32 public maxPriceStaleness = 120;
-    
- 
-    // PORT: `transient` removed (regular storage by portability choice; chain 4663
-    // DOES support TSTORE / ArbOS 61).
-    // NOTE: this RedStone verifier is DEAD on Robinhood Chain — retained only for
-    // the legacy Base fork tests; the live verifier is ChainlinkPriceVerifier.
+
+    // DEAD on 4663 — retained for legacy Base fork tests; live one is ChainlinkPriceVerifier
     address public pendingTokenIn;
     address public pendingTokenOut;
     uint256 public pendingAmountIn;
@@ -107,8 +96,7 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         emit TWAPOracleSet(_twapOracle);
     }
 
-    /// @notice Wire in an on-chain composition adapter. Setting to address(0)
-    ///         disables composition (verifier behaves exactly as before).
+    /// @notice address(0) disables composition.
     function setOracleComposer(address _composer) external onlyOwner {
         oracleComposer = IEpsilonOracleComposer(_composer);
         emit OracleComposerSet(_composer);
@@ -138,10 +126,6 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         emit MaxPriceStalenessSet(_seconds);
     }
     
-    /// @notice Set oracle preference for a specific pair
-    /// @param tokenA First token
-    /// @param tokenB Second token  
-    /// @param preferTWAP True to prefer TWAP, false to prefer Redstone
     function setPairOraclePreference(address tokenA, address tokenB, bool preferTWAP) external onlyOwner {
         (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
         bytes32 pairKey = keccak256(abi.encodePacked(token0, token1));
@@ -199,9 +183,6 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         }
     }
     
-    /// @notice Determine which oracle to use for a pair
-    /// @return useRedstone True if should use Redstone
-    /// @return useTWAP True if should use TWAP
     function _selectOracle(address tokenIn, address tokenOut) internal view returns (bool useRedstone, bool useTWAP) {
         bool hasRedstone = _hasRedstoneFeed(tokenIn, tokenOut);
         bool hasTWAP = _hasTWAPOracle(tokenIn, tokenOut);
@@ -214,11 +195,9 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         bool prefersTWAP = pairPrefersTWAP[pairKey];
         
         if (prefersTWAP) {
-            // Prefer TWAP, fallback to Redstone
             if (hasTWAP) return (false, true);
             if (hasRedstone) return (true, false);
         } else {
-            // Prefer Redstone, fallback to TWAP
             if (hasRedstone) return (true, false);
             if (hasTWAP) return (false, true);
         }
@@ -228,11 +207,7 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     
     // ============ PRICE FUNCTIONS ============
 
-    /// @dev Central oracle dispatch. Tries direct (Redstone / TWAP) first;
-    ///      falls back to composition through the OracleComposer when wired up.
-    /// @return price tokenOut per 1 tokenIn (in tokenOut's smallest unit). 0 if no path.
-    /// @return direct True if direct path; false if composed via intermediate.
-    /// @return intermediate Token used by composition (address(0) when direct).
+    /// @return price tokenOut per 1 tokenIn (smallest units); 0 if no path.
     function _resolvePrice(address tokenIn, address tokenOut)
         internal
         view
@@ -246,7 +221,6 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         if (useTWAP) {
             return (twapOracle.getTWAPPrice(tokenIn, tokenOut), true, address(0));
         }
-        // Composition fallback (Aave/Morpho-style).
         if (address(oracleComposer) != address(0)) {
             (price, intermediate) = oracleComposer.getDerivedPrice(tokenIn, tokenOut);
             if (price > 0) return (price, false, intermediate);
@@ -266,14 +240,13 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         if (feedIn == bytes32(0)) revert FeedNotSet();
         if (feedOut == bytes32(0)) revert FeedNotSet();
 
-        // Get both prices with timestamps in single call for gas efficiency
         bytes32[] memory feedIds = new bytes32[](2);
         feedIds[0] = feedIn;
         feedIds[1] = feedOut;
 
         (uint256[] memory values, uint256 timestamp) = getOracleNumericValuesAndTimestampFromTxMsg(feedIds);
 
-        // Validate price freshness (Redstone timestamps are in milliseconds)
+        // RedStone timestamps are in milliseconds
         if (block.timestamp > (timestamp / 1000) + maxPriceStaleness) revert PriceStale();
 
         uint256 priceIn = values[0];
@@ -287,7 +260,6 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     }
     
     function validateSwapOutput() external view {
-        // Full bypass for trusted keeper
         if (pendingSkipValidation) {
             return;
         }
@@ -313,13 +285,10 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
             return;
         }
 
-        // No direct oracle — try composition fallback.
         if (address(oracleComposer) != address(0)) {
             (uint256 derivedPrice, ) = oracleComposer.getDerivedPrice(tokenIn, tokenOut);
             if (derivedPrice > 0) {
-                // Add extra slippage tolerance to compensate for compound oracle
-                // error across two hops. Composition is mathematically the
-                // product of two independent oracle reads, so noise compounds.
+                // two-hop noise compounds; widen the tolerance
                 uint32 bonus = oracleComposer.derivedPriceSlippagePpmBonus();
                 uint256 effectiveSlippage = maxSlippage + bonus;
                 if (effectiveSlippage > PPM_DENOMINATOR) effectiveSlippage = PPM_DENOMINATOR;
@@ -332,9 +301,7 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
             }
         }
 
-        // Existing behavior: no oracle path at all → silently skip validation.
-        // Front door is gated by preflight check + checkTriggerPrice; this
-        // matches V1's policy of fail-open when no oracle is configured.
+        // no oracle path: fail open (V1 policy); front door gated by indexer preflight
         return;
     }
     
@@ -348,14 +315,13 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         bytes32 feedIn = redstoneFeedIds[tokenIn];
         bytes32 feedOut = redstoneFeedIds[tokenOut];
 
-        // Get both prices with timestamps in single call
         bytes32[] memory feedIds = new bytes32[](2);
         feedIds[0] = feedIn;
         feedIds[1] = feedOut;
 
         (uint256[] memory values, uint256 timestamp) = getOracleNumericValuesAndTimestampFromTxMsg(feedIds);
 
-        // Validate price freshness (Redstone timestamps are in milliseconds)
+        // RedStone timestamps are in milliseconds
         if (block.timestamp > (timestamp / 1000) + maxPriceStaleness) revert PriceStale();
 
         uint256 priceIn = values[0];
@@ -407,13 +373,12 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         bytes32 feedId = redstoneFeedIds[token];
         if (feedId == bytes32(0)) revert FeedNotSet();
 
-        // Get price with timestamp
         bytes32[] memory feedIds = new bytes32[](1);
         feedIds[0] = feedId;
 
         (uint256[] memory values, uint256 timestamp) = getOracleNumericValuesAndTimestampFromTxMsg(feedIds);
 
-        // Validate price freshness (Redstone timestamps are in milliseconds)
+        // RedStone timestamps are in milliseconds
         if (block.timestamp > (timestamp / 1000) + maxPriceStaleness) revert PriceStale();
 
         return values[0];
@@ -428,8 +393,7 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
 
         (uint256 currentPrice, , ) = _resolvePrice(tokenIn, tokenOut);
 
-        // No oracle path at all — preserve V1 behavior of allowing execution.
-        // The preflight in the indexer is the front-door gate for this case.
+        // no oracle: fail open (V1 policy); indexer preflight is the front door
         if (currentPrice == 0) return true;
 
         triggered = isStopLoss ? currentPrice <= triggerPrice : currentPrice >= triggerPrice;
@@ -437,11 +401,7 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
 
     // ============ VIEW HELPER FOR ORACLE COMPOSITION ============
 
-    /// @notice Tells callers (off-chain indexer / frontend) whether a pair is
-    ///         pricable, and through which path. Used by the preflight gate
-    ///         to decide whether to accept a new order.
-    /// @return source 0=none, 1=Redstone direct, 2=TWAP direct, 3=composed
-    /// @return intermediate When composed, the token used. Otherwise address(0).
+    /// @notice 0=none, 1=Redstone direct, 2=TWAP direct, 3=composed.
     function getOracleSource(address tokenIn, address tokenOut)
         external
         view

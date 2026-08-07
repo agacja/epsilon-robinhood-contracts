@@ -3,12 +3,6 @@ pragma solidity 0.8.28;
 
 import {TraitsLib, MakerTraits} from "./libraries/TraitsLib.sol";
 import {Order} from "./OrderTypes.sol";
-// PORT (Robinhood Chain / Chainlink): the RedStone ProxyConnector was removed.
-// It appended a signed RedStone data payload to every router call; under Chainlink
-// there is no payload, and ProxyConnector.proxyCalldata REVERTS with
-// CalldataMustHaveValidPayload() when the RedStone marker is absent (it validates
-// the calldata tail before forwarding). The ChainlinkPriceVerifier pulls prices
-// on-chain, so the Matcher now forwards bare calldata via a plain call.
 
 interface IERC20Metadata {
     function decimals() external view returns (uint8);
@@ -49,10 +43,8 @@ interface IEpsilonRouter {
 }
 
 /// @title EpsilonMatcher
-/// @notice Standalone CoW-style P2P matching module for Epsilon orders.
-/// @dev Must be whitelisted on the router via `setAuthorizedMatcher` before it can move maker funds.
-///      The router still owns invalidation, signature verification, oracle readiness,
-///      and fee distribution — this contract only orchestrates pairing/ring logic.
+/// @notice CoW-style P2P matching; must be allowlisted via router.setAuthorizedMatcher.
+/// @dev Router owns invalidation, signatures, oracle readiness and fee distribution.
 contract EpsilonMatcher {
     using TraitsLib for MakerTraits;
 
@@ -101,7 +93,6 @@ contract EpsilonMatcher {
         ROUTER = IEpsilonRouter(router);
     }
 
-    /// @dev Calls router.matcherPullLeg via a bare router call (no oracle payload suffix under Chainlink)
     function _ringFairnessCheck(
         Order[] calldata orders,
         bytes32[] memory hashes,
@@ -113,10 +104,7 @@ contract EpsilonMatcher {
         uint256 _matchingFeePpm = ROUTER.matchingFeePpm();
         for (uint256 i; i < n;) {
             uint256 next = (i + 1) % n;
-            // Mirror the router's VAT fee model (_matcherDistribute): keeper and
-            // referral are flat ppm of the leg amount; the matcher protocol cut is
-            // matchingFeePpm/1e6 OF those fees — not a flat ppm of the amount. A
-            // referralFeePpm with no referrer levies nothing.
+            // mirrors _matcherDistribute: VAT is matchingFeePpm OF (keeper+referral) fees
             uint256 rPpm = orders[next].referrer == address(0) ? 0 : orders[next].referralFeePpm;
             uint256 netReceived;
             uint256 totalFeePpm;
@@ -125,18 +113,13 @@ contract EpsilonMatcher {
                 uint256 rFee = (amounts[next] * rPpm) / PPM_DENOMINATOR;
                 uint256 pFee = ((kFee + rFee) * _matchingFeePpm) / PPM_DENOMINATOR;
                 netReceived = amounts[next] - kFee - rFee - pFee;
-                // Effective total in ppm for the slippage default below. The VAT
-                // term is CEILED: the actual pFee can carry a fractional ppm (e.g.
-                // keeper 2505 ppm at 10% VAT = 250.5 ppm), and flooring it here
-                // would make a perfectly fair ring fail the tolerance by that
-                // fraction.
+                // ceil the VAT term: flooring fails a fair ring by the fractional ppm
                 totalFeePpm = keeperFeePpm + rPpm
                     + ((keeperFeePpm + rPpm) * _matchingFeePpm + PPM_DENOMINATOR - 1) / PPM_DENOMINATOR;
             }
             uint256 maxSlippage = orders[i].makerTraits.maxSlippagePpm();
             if (maxSlippage == 0) maxSlippage = totalFeePpm;
-            // A tolerance of >=100% means "accept anything" — without this clamp the
-            // unchecked subtraction below would wrap and make the order unmatchable.
+            // >=100% = accept anything; also keeps the unchecked subtraction from wrapping
             if (maxSlippage < PPM_DENOMINATOR) {
                 uint256 minAcceptable;
                 unchecked { minAcceptable = (outputAmounts[i] * (PPM_DENOMINATOR - maxSlippage)) / PPM_DENOMINATOR; }
@@ -163,7 +146,6 @@ contract EpsilonMatcher {
         (netToRecipient, oraclePrice) = abi.decode(result, (uint256, uint256));
     }
 
-    /// @dev Calls router.matcherExecuteHybridLeg (bare calldata; no oracle payload)
     function _callMatcherExecuteHybridLeg(
         Order calldata order,
         bytes calldata signature,
@@ -182,9 +164,6 @@ contract EpsilonMatcher {
         (ringNet, overflowOut, oraclePrice) = abi.decode(result, (uint256, uint256, uint256));
     }
 
-    /// @dev Forward an encoded call to the Router, bubbling any revert data.
-    ///      Replaces RedStone's ProxyConnector.proxyCalldata (no payload to append
-    ///      under Chainlink). Non-payable — matcher legs never move native ETH.
     function _routerCall(bytes memory encoded) private returns (bytes memory) {
         (bool ok, bytes memory result) = address(ROUTER).call(encoded);
         if (!ok) {
@@ -274,7 +253,6 @@ contract EpsilonMatcher {
     }
 
     /// @notice Match N orders forming a ring: orders[i].tokenOut == orders[i+1].tokenIn, last wraps
-    /// @dev Pure P2P settlement at oracle price, per-leg slippage enforced via ring fairness check.
     function matchRingOrders(
         Order[] calldata orders,
         bytes[] calldata signatures,

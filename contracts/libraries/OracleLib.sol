@@ -5,68 +5,63 @@ import {IOracleAdapter} from "../interfaces/IOracleAdapter.sol";
 
 interface IEpsilonPriceVerifier {
     /// @return price tokenOut-per-tokenIn (tokenOut smallest units); 0 = no oracle path.
-    function getPrice(address tokenIn, address tokenOut) external view returns (uint256);
+    /// @dev decIn/decOut are router-committed, pinned at registration — never live decimals().
+    function getPrice(address tokenIn, address tokenOut, uint8 decIn, uint8 decOut) external view returns (uint256);
     function validateSwap(
         address tokenIn, address tokenOut,
         uint256 amountIn, uint256 amountOut,
-        uint256 maxSlippageOverride, bool isStopLoss
+        uint256 maxSlippageOverride, bool isStopLoss,
+        uint8 decIn, uint8 decOut
     ) external view;
 }
 
-/// @notice Direct-args oracle plumbing.
-///
-/// The RedStone-era mechanism this replaces set a 7-field "pending context" in
-/// the verifier's storage and then forwarded the tx's calldata suffix to
-/// no-arg selectors — necessary when prices rode in on signed RedStone payloads,
-/// pure waste on 4663 where the verifier reads Chainlink/TWAP on-chain: the
-/// context writes alone cost ~9 SSTOREs per fill. RedStone does not exist on
-/// this chain; both hot-path calls are now plain view staticcalls with args.
-///
-/// Entry points stay `internal` so they inline into the Router's bytecode.
+/// @notice Direct-args oracle plumbing; entry points internal so they inline into the Router.
 library OracleLib {
     error PriceTooHigh();
     error PriceVerifierNotSet();
     error NoOracleAvailable();
 
+    /// @return price 0 when no oracle path exists at all (see `degraded`).
+    /// @return degraded Primary reverted and no fallback answered — callers must fail closed.
     function getPriceWithFallback(
         address primaryVerifier,
         address[] storage fallbackAdapters,
         address tokenIn,
-        address tokenOut
-    ) internal view returns (uint256 price) {
+        address tokenOut,
+        uint8 decIn,
+        uint8 decOut
+    ) internal view returns (uint256 price, bool degraded) {
         if (primaryVerifier == address(0)) revert PriceVerifierNotSet();
 
-        // Soft read: a reverting primary (PriceStale, sequencer down, …) means
-        // "advance to the fallback adapters", same as the old 0-on-revert forward.
-        try IEpsilonPriceVerifier(primaryVerifier).getPrice(tokenIn, tokenOut) returns (uint256 p) {
+        // soft read: revert = advance to fallbacks, but remember it reverted
+        try IEpsilonPriceVerifier(primaryVerifier).getPrice(tokenIn, tokenOut, decIn, decOut) returns (uint256 p) {
             price = p;
         } catch {
             price = 0;
+            degraded = true;
         }
         if (price != 0) {
             if (price > type(uint128).max) revert PriceTooHigh();
-            return price;
+            return (price, false);
         }
 
         price = _tryFallbackAdapters(fallbackAdapters, tokenIn, tokenOut);
-        if (price != 0) return price;
-
-        revert NoOracleAvailable();
+        if (price != 0) return (price, false);
+        // (0,false) = no oracle anywhere → quote-bounded fills; (0,true) = broken → fail closed
+        return (0, degraded);
     }
 
     function validateSwapOutput(
         address primaryVerifier,
         address tokenIn, address tokenOut,
         uint256 amountIn, uint256 amountOut,
-        uint256 maxSlippageOverride, bool isStopLoss, bool skipValidation
+        uint256 maxSlippageOverride, bool isStopLoss, bool skipValidation,
+        uint8 decIn, uint8 decOut
     ) internal view {
         if (primaryVerifier == address(0)) revert PriceVerifierNotSet();
-        // Skip used to round-trip a context write + a call that early-returned;
-        // now it costs nothing.
         if (skipValidation) return;
-        // Strict: verifier reverts (SlippageTooHigh etc.) bubble to the caller.
         IEpsilonPriceVerifier(primaryVerifier).validateSwap(
-            tokenIn, tokenOut, amountIn, amountOut, maxSlippageOverride, isStopLoss
+            tokenIn, tokenOut, amountIn, amountOut, maxSlippageOverride, isStopLoss, decIn, decOut
         );
     }
 

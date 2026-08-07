@@ -3,9 +3,7 @@ pragma solidity 0.8.28;
 
 import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
 
-/// @dev Minimal Uniswap v4 PoolManager surface (vendored — matches v4-core).
-///      Currency is an address (address(0) = native ETH); PoolKey tuple layout
-///      must stay (address,address,uint24,int24,address) to match the ABI.
+/// @dev Minimal v4 PoolManager surface; PoolKey tuple layout must match v4-core ABI.
 interface IV4PoolManager {
     struct PoolKey {
         address currency0;
@@ -48,14 +46,11 @@ contract EpsilonV4Executor {
     IV4PoolManager public immutable MANAGER;
     address public immutable WETH;
 
-    /// @dev TickMath.MIN_SQRT_PRICE + 1 / MAX_SQRT_PRICE - 1: "no price limit"
-    ///      bounds for exact-in swaps (slippage is enforced on minAmountOut).
+    /// @dev TickMath bounds ±1 = "no price limit"; slippage is enforced on minAmountOut.
     uint160 private constant MIN_SQRT_PRICE_LIMIT = 4295128740;
     uint160 private constant MAX_SQRT_PRICE_LIMIT = 1461446703485210103287273052203988822378723970341;
 
-    /// @notice One multihop step: swap the running currency into
-    ///         `intermediateCurrency` (address(0) = native ETH) through the
-    ///         pool it forms with it. Mirrors v4-periphery's PathKey shape.
+    /// @notice One multihop step; mirrors v4-periphery's PathKey shape.
     struct Hop {
         address intermediateCurrency;
         uint24 fee;
@@ -71,9 +66,7 @@ contract EpsilonV4Executor {
     /// @dev ETH arrives from WETH.withdraw and MANAGER.take(native).
     receive() external payable {}
 
-    /// @notice Exact-in single-hop swap through one v4 pool.
-    /// @param currencyIn The POOL-side input currency: key.currency0 or
-    ///        key.currency1; address(0) means the native side (caller pays WETH).
+    /// @notice Exact-in single hop; currencyIn address(0) = native side (caller pays WETH).
     function swapExactIn(
         IV4PoolManager.PoolKey calldata key,
         address currencyIn,
@@ -91,8 +84,7 @@ contract EpsilonV4Executor {
         return _run(currencyIn, path, amountIn, minAmountOut);
     }
 
-    /// @notice Exact-in multihop: currencyIn -> path[0].intermediateCurrency
-    ///         -> ... -> path[last].intermediateCurrency (the output currency).
+    /// @notice Exact-in multihop; the last hop's intermediateCurrency is the output.
     function swapExactInPath(
         address currencyIn,
         Hop[] calldata path,
@@ -111,9 +103,7 @@ contract EpsilonV4Executor {
     {
         if (amountIn == 0) revert ZeroAmount();
 
-        // Pull the input from the caller. The caller always pays ERC20 — WETH
-        // when the pool side is native (unwrapped here so the callback can
-        // settle with value).
+        // caller always pays ERC20: WETH is pulled and unwrapped for a native pool side
         if (currencyIn == address(0)) {
             WETH.safeTransferFrom(msg.sender, address(this), amountIn);
             IWETH9(WETH).withdraw(amountIn);
@@ -125,8 +115,7 @@ contract EpsilonV4Executor {
         amountOut = abi.decode(result, (uint256));
         if (amountOut < minAmountOut) revert InsufficientOutput();
 
-        // Return the output to the caller (EpsilonRouter): wrap native to WETH
-        // so the router's ERC20 balance-delta accounting sees it.
+        // wrap native output so the router's ERC20 balance-delta accounting sees it
         address currencyOut = path[path.length - 1].intermediateCurrency;
         if (currencyOut == address(0)) {
             IWETH9(WETH).deposit{value: amountOut}();
@@ -136,9 +125,7 @@ contract EpsilonV4Executor {
         }
     }
 
-    /// @notice PoolManager unlock callback: run every hop, then settle the
-    ///         input once and take the final output once — intermediate hop
-    ///         deltas net to zero inside the manager's flash accounting.
+    /// @notice Unlock callback: run every hop, settle the input once, take the output once.
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         if (msg.sender != address(MANAGER)) revert NotPoolManager();
         (address currencyIn, Hop[] memory path, uint256 amountIn) = abi.decode(data, (address, Hop[], uint256));
@@ -161,16 +148,14 @@ contract EpsilonV4Executor {
                 ""
             );
 
-            // BalanceDelta packs amount0 in the high 128 bits (arithmetic shift
-            // preserves the sign) and amount1 in the low 128. The output side
-            // must be a positive credit.
+            // BalanceDelta: amount0 in high 128 bits (arithmetic shift keeps sign), amount1 low
             int128 outSigned = zeroForOne ? int128(delta) : int128(delta >> 128);
             if (outSigned <= 0) revert BadSwapDelta();
             amount = uint256(uint128(outSigned));
             current = next;
         }
 
-        // Pay the input leg (v4 payment protocol).
+        // pay the input leg (v4 payment protocol)
         if (currencyIn == address(0)) {
             MANAGER.settle{value: amountIn}();
         } else {
@@ -179,7 +164,7 @@ contract EpsilonV4Executor {
             MANAGER.settle();
         }
 
-        // Collect the final output (native take sends ETH to receive()).
+        // native take sends ETH to receive()
         MANAGER.take(current, address(this), amount);
 
         return abi.encode(amount);

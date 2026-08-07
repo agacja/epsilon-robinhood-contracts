@@ -19,9 +19,7 @@ interface ISwapRouter02 {
     function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
 }
 
-/// @dev EpsilonV4Executor: pulls `currencyIn` from the caller (WETH when the pool
-///      side is native, unwrapped internally), enforces `minAmountOut`, and
-///      returns the output token to the caller.
+/// @dev Pulls currencyIn from the caller (WETH when native), enforces minAmountOut.
 interface IEpsilonV4Executor {
     struct PoolKey {
         address currency0;
@@ -37,14 +35,8 @@ interface IEpsilonV4Executor {
 }
 
 /// @title  EpsilonV3V4Bridge
-/// @notice Routes a Uniswap v3 leg (tokenIn -> WETH) into a Uniswap v4 leg
-///         (WETH -> tokenOut) atomically, letting one `EpsilonRouter.swap()` trade
-///         a v3-only asset for a v4-only asset (e.g. memecoin -> tokenized stock),
-///         which no single venue can route.
-/// @dev    Allowlisted as an ordinary swap target: the router approves this
-///         contract for tokenIn and calls it, exactly as it does the v3 router and
-///         v4 executor it wraps. Holds no funds at rest; any failure reverts the
-///         whole swap. `minAmountOut` is enforced by the v4 executor.
+/// @notice Atomically routes a v3 leg (tokenIn -> WETH) into a v4 leg (WETH -> tokenOut).
+/// @dev Allowlisted as an ordinary swap target; holds no funds at rest.
 contract EpsilonV3V4Bridge is ReentrancyGuardTransient {
     using SafeTransferLib for address;
 
@@ -61,10 +53,7 @@ contract EpsilonV3V4Bridge is ReentrancyGuardTransient {
         WETH = weth;
     }
 
-    /// @param v4CurrencyIn Pool-side input for the v4 leg: WETH, or address(0) for
-    ///        a native-ETH pool (the executor pulls WETH and unwraps).
-    /// @param minAmountOut Final slippage floor; enforced by the v4 executor.
-    /// @param recipient    Where tokenOut is sent (the router).
+    /// @notice v4CurrencyIn address(0) = native v4 pool; minAmountOut binds the v4 leg.
     function bridgeV3ToV4(
         address tokenIn,
         uint256 amountIn,
@@ -79,8 +68,7 @@ contract EpsilonV3V4Bridge is ReentrancyGuardTransient {
 
         tokenIn.safeTransferFrom(msg.sender, address(this), amountIn);
 
-        // Leg 1: v3 tokenIn -> WETH into this contract. Slippage is enforced once,
-        // on the final v4 output, so this leg's own floor is 0.
+        // slippage is enforced once on the final v4 output, so this leg's floor is 0
         tokenIn.safeApprove(V3_ROUTER, amountIn);
         ISwapRouter02(V3_ROUTER).exactInputSingle(
             ISwapRouter02.ExactInputSingleParams({
@@ -95,11 +83,10 @@ contract EpsilonV3V4Bridge is ReentrancyGuardTransient {
         );
         tokenIn.safeApprove(V3_ROUTER, 0);
 
-        // Realized balance is this swap's v3 output (nothing is held at rest).
+        // realized balance is this swap's v3 output (nothing held at rest)
         uint256 wethIn = SafeTransferLib.balanceOf(WETH, address(this));
         if (wethIn == 0) revert NoIntermediate();
 
-        // Leg 2: v4 WETH -> tokenOut; the executor reverts if amountOut < minAmountOut.
         WETH.safeApprove(V4_EXECUTOR, wethIn);
         amountOut = IEpsilonV4Executor(V4_EXECUTOR).swapExactIn(v4Key, v4CurrencyIn, wethIn, minAmountOut);
         WETH.safeApprove(V4_EXECUTOR, 0);
